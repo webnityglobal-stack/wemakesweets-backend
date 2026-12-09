@@ -116,7 +116,8 @@ const shiprocketRequest = async (
   method,
   endpoint,
   data = null,
-  params = null
+  params = null,
+  isRetry = false
 ) => {
 
   const token = await getShiprocketToken();
@@ -141,6 +142,14 @@ const shiprocketRequest = async (
     return response.data;
 
   } catch (error) {
+    if (error.response?.status === 401 && !isRetry) {
+      console.warn(
+        `Shiprocket token rejected (401) on ${method} ${endpoint}. Refreshing token and retrying...`
+      );
+      shiprocketToken = null;
+      tokenExpiry = null;
+      return await shiprocketRequest(method, endpoint, data, params, true);
+    }
 
     console.error(
       `Shiprocket ${method} ${endpoint} error:`,

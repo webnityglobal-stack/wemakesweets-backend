@@ -137,10 +137,22 @@ const paymentSchema = new mongoose.Schema(
 
 
     // =================================================
-    // FASTRR / GATEWAY ORDER ID
+    // FASTRR / GATEWAY ORDER ID & CHECKOUT TOKEN
     // =================================================
 
     gatewayOrderId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+
+    previousGatewayOrderIds: {
+      type: [String],
+      default: [],
+      index: true,
+    },
+
+    checkoutToken: {
       type: String,
       default: null,
       index: true,

@@ -885,18 +885,28 @@ const getAllOrders = async (req, res) => {
       );
 
     // =================================================
-    // AUTO-FIX: ONLINE orders jo PROCESSING/PENDING mein stuck hain
-    // Background mein silently fix karo — response delay mat karo
+    // AUTO-SYNC & AUTO-FIX:
+    // 1) Sync paid FastRR orders / missing Shiprocket orders
+    // 2) Only fail ONLINE orders if explicitly failed or stale (>30 mins)
+    // Background mein silently run karo — response delay mat karo
     // =================================================
     try {
-      const { markOrderAndPaymentFailed, isPaymentSuccessful, isPaymentFailed } = require("./paymentController");
+      const {
+        syncFastrrOrder,
+        markOrderAndPaymentFailed,
+        isPaymentSuccessful,
+        isPaymentFailed,
+        isStalePendingPayment,
+      } = require("./paymentController");
       const { fetchFastRROrderDetails } = require("../services/fastrrService");
 
       const stuckOrders = orders.filter(
         (o) =>
-          o.paymentMethod === "ONLINE" &&
-          (o.paymentStatus === "PROCESSING" || o.paymentStatus === "PENDING") &&
-          (o.orderStatus === "PENDING" || o.orderStatus === "PROCESSING")
+          (o.paymentMethod === "ONLINE" &&
+            (o.paymentStatus === "PROCESSING" || o.paymentStatus === "PENDING") &&
+            (o.orderStatus === "PENDING" || o.orderStatus === "PROCESSING")) ||
+          ((o.orderStatus === "CONFIRMED" || o.paymentStatus === "PAID") &&
+            (!o.shiprocket?.orderId || !o.fastrrSyncedAt))
       );
 
       if (stuckOrders.length > 0) {
@@ -904,28 +914,96 @@ const getAllOrders = async (req, res) => {
         (async () => {
           for (const o of stuckOrders) {
             try {
-              const payment = await Payment.findOne({ order: o._id });
-              if (payment && payment.gatewayOrderId) {
-                try {
-                  const checkoutDetails = await fetchFastRROrderDetails(String(payment.gatewayOrderId));
-                  if (isPaymentSuccessful(null, checkoutDetails, null)) {
-                    // Payment actually success hai — chhod do
-                    console.log(`[AdminOrders] Skipping ${o.orderId} — FastRR shows SUCCESS`);
-                    continue;
-                  }
-                } catch (_) {}
-              }
-              // Payment complete nahi hui — FAILED mark karo
-              const freshOrder = await Order.findById(o._id);
+              const freshOrder = await Order.findById(o._id).populate("items.product");
               const freshPayment = await Payment.findOne({ order: o._id });
-              if (freshOrder && (freshOrder.paymentStatus === "PROCESSING" || freshOrder.paymentStatus === "PENDING")) {
+              if (!freshOrder || !freshPayment) continue;
+
+              // Retry Shiprocket creation if already paid/confirmed
+              if (
+                (freshOrder.orderStatus === "CONFIRMED" ||
+                  freshOrder.paymentStatus === "PAID") &&
+                !freshOrder.shiprocket?.orderId
+              ) {
+                let checkoutDetails = null;
+                if (freshPayment.gatewayOrderId) {
+                  try {
+                    checkoutDetails = await fetchFastRROrderDetails(
+                      String(freshPayment.gatewayOrderId)
+                    );
+                  } catch (_) {}
+                }
+                await syncFastrrOrder(freshOrder, freshPayment, checkoutDetails, null);
+                continue;
+              }
+
+              if (freshPayment.gatewayOrderId) {
+                let checkoutDetails = null;
+                let fetchedOk = false;
+                try {
+                  checkoutDetails = await fetchFastRROrderDetails(
+                    String(freshPayment.gatewayOrderId)
+                  );
+                  fetchedOk = true;
+                } catch (fetchErr) {
+                  console.warn(
+                    `[AdminOrders] FastRR fetch failed for ${o.orderId}:`,
+                    fetchErr.message
+                  );
+                }
+
+                if (fetchedOk && isPaymentSuccessful(null, checkoutDetails, null)) {
+                  await syncFastrrOrder(freshOrder, freshPayment, checkoutDetails, null);
+                  console.log(
+                    `[AdminOrders] Synced paid FastRR order: ${o.orderId} → CONFIRMED/PAID`
+                  );
+                  continue;
+                }
+
+                if (fetchedOk && isPaymentFailed(null, checkoutDetails, null)) {
+                  await markOrderAndPaymentFailed(
+                    freshOrder,
+                    freshPayment,
+                    checkoutDetails?.result?.error ||
+                      checkoutDetails?.message ||
+                      "Payment cancelled / failed in FastRR",
+                    checkoutDetails
+                  );
+                  console.log(
+                    `[AdminOrders] Marked explicitly failed order: ${o.orderId} → FAILED/CANCELLED`
+                  );
+                  continue;
+                }
+
+                if (
+                  fetchedOk &&
+                  (freshOrder.paymentStatus === "PROCESSING" ||
+                    freshOrder.paymentStatus === "PENDING") &&
+                  isStalePendingPayment(freshOrder, freshPayment)
+                ) {
+                  await markOrderAndPaymentFailed(
+                    freshOrder,
+                    freshPayment,
+                    "Payment not completed / session expired",
+                    checkoutDetails
+                  );
+                  console.log(
+                    `[AdminOrders] Auto-fixed stale order: ${o.orderId} → FAILED/CANCELLED`
+                  );
+                }
+              } else if (
+                (freshOrder.paymentStatus === "PROCESSING" ||
+                  freshOrder.paymentStatus === "PENDING") &&
+                isStalePendingPayment(freshOrder, freshPayment)
+              ) {
                 await markOrderAndPaymentFailed(
                   freshOrder,
                   freshPayment,
-                  "Payment not completed / cancelled by user",
+                  "Checkout abandoned before payment gateway initialization",
                   null
                 );
-                console.log(`[AdminOrders] Auto-fixed stuck order: ${o.orderId} → FAILED/CANCELLED`);
+                console.log(
+                  `[AdminOrders] Auto-fixed abandoned order (no gatewayOrderId): ${o.orderId} → FAILED/CANCELLED`
+                );
               }
             } catch (fixErr) {
               console.warn(`[AdminOrders] Could not fix order ${o.orderId}:`, fixErr.message);

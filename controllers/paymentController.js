@@ -19,7 +19,36 @@ const {
 } = require("../services/shiprocketService");
 
 const whatsappService = require("../services/whatsappService");
-const { autoLinkSingleOrderIfUserExists } = require("../utils/guestOrderLinker");
+const {
+  autoLinkSingleOrderIfUserExists,
+  findUserByPhone,
+} = require("../utils/guestOrderLinker");
+
+const STALE_ONLINE_PAYMENT_TIMEOUT_MS = 30 * 60 * 1000;
+const inFlightSyncs = new Map();
+
+const isStalePendingPayment = (order, payment = null) => {
+  const refDate =
+    payment?.updatedAt ||
+    payment?.createdAt ||
+    order?.updatedAt ||
+    order?.createdAt;
+  if (!refDate) return false;
+  const ageMs = Date.now() - new Date(refDate).getTime();
+  return Number.isFinite(ageMs) && ageMs >= STALE_ONLINE_PAYMENT_TIMEOUT_MS;
+};
+
+const extractOrderIdFromRedirectUrl = (urlStr) => {
+  if (!urlStr || typeof urlStr !== "string") return null;
+  try {
+    const parsed = new URL(urlStr);
+    const oid = parsed.searchParams.get("orderId");
+    return oid ? oid.trim() : null;
+  } catch (_) {
+    const match = urlStr.match(/[?&]orderId=([^&#]+)/i);
+    return match ? decodeURIComponent(match[1]).trim() : null;
+  }
+};
 
 // =====================================================
 // HELPER: GET USER ID
@@ -107,14 +136,18 @@ const parseAddressData = (sourceAddress, fallbackUser = null) => {
   const addr = sourceAddress || {};
   const user = fallbackUser || {};
 
-  const rawAddress =
+  const rawAddress = String(
     addr.line1 ||
-    addr.address1 ||
-    addr.address_1 ||
-    addr.address ||
-    addr.address_line1 ||
-    addr.street ||
-    "";
+      addr.address1 ||
+      addr.address_1 ||
+      addr.address_line_1 ||
+      addr.address ||
+      addr.address_line1 ||
+      addr.full_address ||
+      addr.street_address ||
+      addr.street ||
+      ""
+  ).trim();
 
   // If there's no real address or it's just the placeholder "Customer Address",
   // do NOT invent a fake static address.
@@ -131,58 +164,55 @@ const parseAddressData = (sourceAddress, fallbackUser = null) => {
     .trim();
 
   const name =
-    addr.name ||
-    rawFullName ||
-    addr.customer_name ||
-    addr.customerName ||
-    user.name ||
-    "Customer";
+    String(
+      addr.name ||
+        rawFullName ||
+        addr.customer_name ||
+        addr.customerName ||
+        user.name ||
+        ""
+    ).trim() || "Customer";
 
   const phone = normalizePhone(
     addr.phone ||
-    addr.mobile ||
-    addr.phone_number ||
-    addr.phoneNumber ||
-    user.phone ||
-    "9999999999"
+      addr.mobile ||
+      addr.phone_number ||
+      addr.phoneNumber ||
+      user.phone ||
+      "9999999999"
   );
 
-  const email =
-    addr.email ||
-    user.email ||
-    "";
+  const email = String(addr.email || user.email || "").trim();
 
   const address = rawAddress;
 
-  const address2 =
+  const address2 = String(
     addr.line2 ||
-    addr.address2 ||
-    addr.address_2 ||
-    addr.address_line2 ||
-    "";
+      addr.address2 ||
+      addr.address_2 ||
+      addr.address_line_2 ||
+      addr.address_line2 ||
+      addr.landmark ||
+      ""
+  ).trim();
 
-  const city =
-    addr.city ||
-    "Meerut";
+  const city = String(addr.city || addr.town || "").trim() || "Meerut";
 
   const state =
-    addr.state ||
-    addr.province ||
-    "Uttar Pradesh";
+    String(addr.state || addr.province || "").trim() || "Uttar Pradesh";
 
   const pincode =
     String(
       addr.pincode ||
-      addr.zip ||
-      addr.postal_code ||
-      addr.postalCode ||
-      addr.zipcode ||
-      "250002"
-    ).trim();
+        addr.pin_code ||
+        addr.zip ||
+        addr.postal_code ||
+        addr.postalCode ||
+        addr.zipcode ||
+        ""
+    ).trim() || "250002";
 
-  const country =
-    addr.country ||
-    "India";
+  const country = String(addr.country || "").trim() || "India";
 
   return {
     name,
@@ -201,6 +231,25 @@ const parseAddressData = (sourceAddress, fallbackUser = null) => {
 // HELPER: RESOLVE & SAVE ORDER ADDRESS
 // =====================================================
 
+const extractNestedAddress = (payload) => {
+  if (!payload || typeof payload !== "object") return null;
+  return (
+    payload.shipping_address ||
+    payload.result?.shipping_address ||
+    payload.data?.shipping_address ||
+    payload.result?.data?.shipping_address ||
+    payload.order?.shipping_address ||
+    payload.result?.order?.shipping_address ||
+    payload.billing_address ||
+    payload.result?.billing_address ||
+    payload.data?.billing_address ||
+    payload.order?.billing_address ||
+    payload.customer_details?.shipping_address ||
+    payload.result?.customer_details?.shipping_address ||
+    null
+  );
+};
+
 const resolveAndSaveOrderAddress = async (
   order,
   checkoutOrderDetails = null,
@@ -208,32 +257,16 @@ const resolveAndSaveOrderAddress = async (
 ) => {
   try {
     // 1. Try checkoutOrderDetails (FastRR checkout order details)
-    const checkoutAddress =
-      checkoutOrderDetails?.result?.shipping_address ||
-      checkoutOrderDetails?.shipping_address ||
-      checkoutOrderDetails?.data?.shipping_address ||
-      checkoutOrderDetails?.result?.data?.shipping_address ||
-      checkoutOrderDetails?.result?.billing_address ||
-      checkoutOrderDetails?.billing_address ||
-      checkoutOrderDetails?.data?.billing_address;
+    const checkoutAddress = extractNestedAddress(checkoutOrderDetails);
 
     // 2. Try webhookData (FastRR webhook)
-    const webhookAddress =
-      webhookData?.shipping_address ||
-      webhookData?.result?.shipping_address ||
-      webhookData?.data?.shipping_address ||
-      webhookData?.billing_address ||
-      webhookData?.result?.billing_address ||
-      webhookData?.data?.billing_address;
+    const webhookAddress = extractNestedAddress(webhookData);
 
     // 3. Try payment gatewayResponse
     let paymentAddress = null;
     if (order.paymentId) {
       const p = await Payment.findById(order.paymentId).lean();
-      paymentAddress =
-        p?.gatewayResponse?.shipping_address ||
-        p?.gatewayResponse?.result?.shipping_address ||
-        p?.gatewayResponse?.billing_address;
+      paymentAddress = extractNestedAddress(p?.gatewayResponse);
     }
 
     // 4. Try order.shippingAddress IF it has a real address
@@ -271,21 +304,35 @@ const resolveAndSaveOrderAddress = async (
       }
     }
 
-    // 7. Try user profile
+    // 7. Try user profile & FastRR customer_details fallback
     let userDoc = null;
     if (order.user) {
       userDoc = await User.findById(order.user).lean();
     }
+    const customerDetails =
+      checkoutOrderDetails?.result?.customer_details ||
+      checkoutOrderDetails?.customer_details ||
+      checkoutOrderDetails?.data?.customer_details ||
+      webhookData?.customer_details ||
+      webhookData?.data?.customer_details ||
+      webhookData?.customer ||
+      null;
+    const fallbackUser = userDoc || customerDetails || null;
 
     const hasValidAddress = (a) => {
       if (!a || typeof a !== "object") return false;
-      const line =
+      const line = String(
         a.line1 ||
-        a.address1 ||
-        a.address_1 ||
-        a.address ||
-        a.address_line1 ||
-        a.street;
+          a.address1 ||
+          a.address_1 ||
+          a.address_line_1 ||
+          a.address ||
+          a.address_line1 ||
+          a.full_address ||
+          a.street_address ||
+          a.street ||
+          ""
+      ).trim();
       return Boolean(line && line !== "Customer Address");
     };
 
@@ -309,7 +356,7 @@ const resolveAndSaveOrderAddress = async (
       return false;
     }
 
-    const parsed = parseAddressData(candidate, userDoc);
+    const parsed = parseAddressData(candidate, fallbackUser);
 
     if (parsed) {
       order.shippingAddress = parsed;
@@ -390,8 +437,21 @@ const isPaymentSuccessful = (
     "SUCCESSFUL",
     "CHARGED",
     "CAPTURED",
+    "SETTLED",
     "ORDER_CREATED",
+    "ORDER_CONFIRMED",
+    "CONFIRMED",
+    "ORDER_PLACED",
+    "PLACED",
+    "PAYMENT_SUCCESS",
+    "PAYMENT_SUCCESSFUL",
+    "PAYMENT_CAPTURED",
   ];
+
+  // Never treat an explicitly failed/cancelled payload as successful
+  if (isPaymentFailed(statusStr, checkoutDetails, webhookData)) {
+    return false;
+  }
 
   if (
     statusStr &&
@@ -400,48 +460,78 @@ const isPaymentSuccessful = (
     return true;
   }
 
-  const cdStatus = String(
-    checkoutDetails?.result?.status || checkoutDetails?.status || ""
-  ).trim().toUpperCase();
-  if (successValues.includes(cdStatus)) return true;
-
-  const cdPaymentStatus = String(
-    checkoutDetails?.result?.payment_status ||
-    checkoutDetails?.payment_status ||
-    ""
-  ).trim().toUpperCase();
-  if (successValues.includes(cdPaymentStatus)) return true;
+  const cdCandidates = [
+    checkoutDetails?.result?.status,
+    checkoutDetails?.result?.payment_status,
+    checkoutDetails?.result?.order_status,
+    checkoutDetails?.result?.data?.status,
+    checkoutDetails?.result?.data?.payment_status,
+    checkoutDetails?.status,
+    checkoutDetails?.payment_status,
+    checkoutDetails?.order_status,
+    checkoutDetails?.data?.status,
+    checkoutDetails?.data?.payment_status,
+    checkoutDetails?.data?.payment_details?.payment_status,
+  ];
+  if (
+    cdCandidates.some((s) =>
+      successValues.includes(String(s || "").trim().toUpperCase())
+    )
+  ) {
+    return true;
+  }
 
   const payments =
-    checkoutDetails?.result?.payments || checkoutDetails?.payments;
+    checkoutDetails?.result?.payments ||
+    checkoutDetails?.payments ||
+    checkoutDetails?.data?.payments;
   if (Array.isArray(payments) && payments.length > 0) {
     const hasSuccess = payments.some((p) => {
       const pStatus = String(
         p?.payment_status || p?.status || ""
-      ).trim().toUpperCase();
+      )
+        .trim()
+        .toUpperCase();
       return successValues.includes(pStatus);
     });
     if (hasSuccess) return true;
   }
 
-  const whStatus = String(
-    webhookData?.status || webhookData?.result?.status || ""
-  ).trim().toUpperCase();
-  if (successValues.includes(whStatus)) return true;
-
-  const whPaymentStatus = String(
-    webhookData?.payment_status ||
-    webhookData?.result?.payment_status ||
-    ""
-  ).trim().toUpperCase();
-  if (successValues.includes(whPaymentStatus)) return true;
+  const whCandidates = [
+    webhookData?.status,
+    webhookData?.result?.status,
+    webhookData?.data?.status,
+    webhookData?.payment_status,
+    webhookData?.result?.payment_status,
+    webhookData?.data?.payment_status,
+    webhookData?.data?.payment_details?.payment_status,
+    webhookData?.payment_details?.payment_status,
+    webhookData?.payment_details?.status,
+    webhookData?.order_status,
+    webhookData?.data?.order_status,
+  ];
+  if (
+    whCandidates.some((s) =>
+      successValues.includes(String(s || "").trim().toUpperCase())
+    )
+  ) {
+    return true;
+  }
 
   const whEvent = String(
-    webhookData?.event || webhookData?.event_type || ""
-  ).trim().toLowerCase();
+    webhookData?.event || webhookData?.event_type || webhookData?.type || ""
+  )
+    .trim()
+    .toLowerCase();
   if (
     whEvent.includes("order.paid") ||
+    whEvent.includes("order.created") ||
+    whEvent.includes("order.confirmed") ||
+    whEvent.includes("order.placed") ||
+    whEvent.includes("order.successful") ||
     whEvent.includes("payment.success") ||
+    whEvent.includes("payment.captured") ||
+    whEvent.includes("payment.paid") ||
     whEvent.includes("checkout.completed")
   ) {
     return true;
@@ -485,45 +575,67 @@ const isPaymentFailed = (
     return true;
   }
 
-  const cdPaymentStatus = String(
-    checkoutDetails?.result?.payment_status ||
-    checkoutDetails?.payment_status ||
-    ""
-  ).trim().toUpperCase();
-  if (failValues.includes(cdPaymentStatus)) return true;
-
-  const cdStatus = String(
-    checkoutDetails?.result?.status || checkoutDetails?.status || ""
-  ).trim().toUpperCase();
-  if (failValues.includes(cdStatus)) return true;
+  const cdCandidates = [
+    checkoutDetails?.result?.payment_status,
+    checkoutDetails?.result?.status,
+    checkoutDetails?.result?.order_status,
+    checkoutDetails?.result?.data?.status,
+    checkoutDetails?.result?.data?.payment_status,
+    checkoutDetails?.payment_status,
+    checkoutDetails?.status,
+    checkoutDetails?.order_status,
+    checkoutDetails?.data?.status,
+    checkoutDetails?.data?.payment_status,
+  ];
+  if (
+    cdCandidates.some((s) =>
+      failValues.includes(String(s || "").trim().toUpperCase())
+    )
+  ) {
+    return true;
+  }
 
   const payments =
-    checkoutDetails?.result?.payments || checkoutDetails?.payments;
+    checkoutDetails?.result?.payments ||
+    checkoutDetails?.payments ||
+    checkoutDetails?.data?.payments;
   if (Array.isArray(payments) && payments.length > 0) {
     const hasFailed = payments.some((p) => {
       const pStatus = String(
         p?.payment_status || p?.status || ""
-      ).trim().toUpperCase();
+      )
+        .trim()
+        .toUpperCase();
       return failValues.includes(pStatus);
     });
     if (hasFailed) return true;
   }
 
-  const whStatus = String(
-    webhookData?.status || webhookData?.result?.status || ""
-  ).trim().toUpperCase();
-  if (failValues.includes(whStatus)) return true;
-
-  const whPaymentStatus = String(
-    webhookData?.payment_status ||
-    webhookData?.result?.payment_status ||
-    ""
-  ).trim().toUpperCase();
-  if (failValues.includes(whPaymentStatus)) return true;
+  const whCandidates = [
+    webhookData?.status,
+    webhookData?.result?.status,
+    webhookData?.data?.status,
+    webhookData?.payment_status,
+    webhookData?.result?.payment_status,
+    webhookData?.data?.payment_status,
+    webhookData?.data?.payment_details?.payment_status,
+    webhookData?.payment_details?.status,
+    webhookData?.order_status,
+    webhookData?.data?.order_status,
+  ];
+  if (
+    whCandidates.some((s) =>
+      failValues.includes(String(s || "").trim().toUpperCase())
+    )
+  ) {
+    return true;
+  }
 
   const whEvent = String(
-    webhookData?.event || webhookData?.event_type || ""
-  ).trim().toLowerCase();
+    webhookData?.event || webhookData?.event_type || webhookData?.type || ""
+  )
+    .trim()
+    .toLowerCase();
   if (
     whEvent.includes("cancelled") ||
     whEvent.includes("canceled") ||
@@ -672,6 +784,17 @@ const fetchAndSaveCheckoutAddress = async (order, payment) => {
 // SHIPROCKET PAYLOAD
 // =====================================================
 
+const isValidEmail = (email) =>
+  typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+
+const formatShiprocketOrderDate = (dateVal) => {
+  const d = dateVal ? new Date(dateVal) : new Date();
+  if (Number.isNaN(d.getTime())) {
+    return new Date().toISOString().slice(0, 16).replace("T", " ");
+  }
+  return d.toISOString().slice(0, 16).replace("T", " ");
+};
+
 const buildShiprocketOrderPayload = (order, paymentMethod) => {
   const address = order.shippingAddress || {};
 
@@ -693,21 +816,41 @@ const buildShiprocketOrderPayload = (order, paymentMethod) => {
     throw new Error(`No shippable items found for order ${order.orderId}`);
   }
 
-  const shiprocketItems = itemsToShip.map((item) => ({
-    name: item.name || "Sweet Item",
-    sku:
-      item.sku ||
-      item.product?.toString() ||
-      `SKU-${item.variantId || order.orderId}`,
-    units: Number(item.quantity) || 1,
-    selling_price: Number(item.price) || 0,
-  }));
+  const usedSkus = new Set();
+  const shiprocketItems = itemsToShip.map((item, idx) => {
+    const baseSku =
+      String(
+        item.sku ||
+          item.product?._id?.toString() ||
+          item.product?.toString() ||
+          `SKU-${item.variantId || order.orderId}`
+      ).trim() || `SKU-${idx + 1}`;
+    let uniqueSku = baseSku;
+    if (usedSkus.has(uniqueSku)) {
+      uniqueSku = `${baseSku}-${idx + 1}`;
+    }
+    usedSkus.add(uniqueSku);
 
-  const totalPackageWeight = itemsToShip.reduce((total, item) => {
+    return {
+      name: item.name || "Sweet Item",
+      sku: uniqueSku,
+      units: Math.max(1, Number(item.quantity) || 1),
+      selling_price: Math.max(0, Number(item.price) || 0),
+    };
+  });
+
+  const totalPackageWeightRaw = itemsToShip.reduce((total, item) => {
     const weight = Number(item.weight || 0);
     const quantity = Number(item.quantity || 1);
     return total + weight * quantity;
   }, 0);
+
+  // Variant weights in catalog are stored in grams (e.g., 250, 500, 1000) while
+  // Shiprocket /orders/create/adhoc expects kilograms. Convert values >= 20 to kg.
+  const normalizedWeightKg =
+    totalPackageWeightRaw >= 20
+      ? Number((totalPackageWeightRaw / 1000).toFixed(3))
+      : Number(totalPackageWeightRaw);
 
   const firstPackageItem = itemsToShip[0] || {};
 
@@ -730,9 +873,8 @@ const buildShiprocketOrderPayload = (order, paymentMethod) => {
       : Number(process.env.SHIPROCKET_PACKAGE_HEIGHT) || 10;
 
   const packageWeight =
-    Number.isFinite(Number(totalPackageWeight)) &&
-    Number(totalPackageWeight) > 0
-      ? Number(totalPackageWeight)
+    Number.isFinite(normalizedWeightKg) && normalizedWeightKg > 0
+      ? Math.max(0.1, normalizedWeightKg)
       : Number(process.env.SHIPROCKET_PACKAGE_WEIGHT) || 0.5;
 
   const isCOD =
@@ -740,24 +882,46 @@ const buildShiprocketOrderPayload = (order, paymentMethod) => {
       .trim()
       .toUpperCase() === "COD";
 
-  const billingName = address.name || order.user?.name || "Customer";
-  const billingAddr = address.address || "";
-  const billingCity = address.city || "Meerut";
-  const billingPincode = String(address.pincode || "250002");
-  const billingState = address.state || "Uttar Pradesh";
+  const billingName =
+    String(address.name || order.user?.name || "").trim() || "Customer";
+  const billingAddr = String(address.address || "").trim();
+  if (!billingAddr || billingAddr === "Customer Address") {
+    throw new Error(
+      `Shipping address is missing or incomplete for order ${order.orderId}`
+    );
+  }
+  const billingCity = String(address.city || "").trim() || "Meerut";
+  const billingPincode =
+    String(address.pincode || "")
+      .replace(/\D/g, "")
+      .slice(0, 6) || "250002";
+  const billingState = String(address.state || "").trim() || "Uttar Pradesh";
 
-  const shippingCharge = Number(order.shippingCharge || 0);
-  const totalDiscount = Number(order.discount || order.couponDiscount || 0);
-  const subTotal = Number(
-    order.subtotal ||
-      Math.max(0, Number(order.totalAmount || 0) + totalDiscount - shippingCharge)
+  const fallbackEmail =
+    process.env.SHIPROCKET_FALLBACK_EMAIL || "orders@wemakesweets.com";
+  const rawEmail = String(address.email || order.user?.email || "").trim();
+  const billingEmail = isValidEmail(rawEmail) ? rawEmail : fallbackEmail;
+
+  const shippingCharge = Math.max(0, Number(order.shippingCharge || 0));
+  const itemsSum = shiprocketItems.reduce(
+    (sum, it) => sum + it.selling_price * it.units,
+    0
   );
+  const rawSubTotal = Number(
+    order.subtotal ||
+      itemsSum ||
+      Math.max(0, Number(order.totalAmount || 0) - shippingCharge)
+  );
+  const subTotal = itemsSum > 0 ? itemsSum : Math.max(1, rawSubTotal);
+  const rawDiscount = Math.max(
+    0,
+    Number(order.discount || order.couponDiscount || 0)
+  );
+  const totalDiscount = Math.min(rawDiscount, subTotal);
 
   return {
     order_id: order.orderId,
-    order_date: order.createdAt
-      ? order.createdAt.toISOString()
-      : new Date().toISOString(),
+    order_date: formatShiprocketOrderDate(order.createdAt),
     pickup_location: process.env.SHIPROCKET_PICKUP_LOCATION || "warehouse",
     comment: "We Make Sweets Order",
 
@@ -770,7 +934,7 @@ const buildShiprocketOrderPayload = (order, paymentMethod) => {
     billing_pincode: billingPincode,
     billing_state: billingState,
     billing_country: address.country || "India",
-    billing_email: address.email || "",
+    billing_email: billingEmail,
     billing_phone: phone,
 
     // SHIPPING
@@ -783,7 +947,7 @@ const buildShiprocketOrderPayload = (order, paymentMethod) => {
     shipping_pincode: billingPincode,
     shipping_state: billingState,
     shipping_country: address.country || "India",
-    shipping_email: address.email || "",
+    shipping_email: billingEmail,
     shipping_phone: phone,
 
     // ITEMS
@@ -811,13 +975,61 @@ const buildShiprocketOrderPayload = (order, paymentMethod) => {
 // HELPER: SYNC FASTRR ORDER (COD vs ONLINE)
 // =====================================================
 
-const syncFastrrOrder = async (
+const performSyncFastrrOrder = async (
   order,
   payment,
   checkoutOrderDetails = null,
   webhookData = null
 ) => {
   if (!order || !payment) return null;
+
+  // Reload fresh documents to avoid stale state across concurrent calls
+  const freshOrder =
+    (await Order.findById(order._id).populate("items.product")) || order;
+  const freshPayment = (await Payment.findById(payment._id)) || payment;
+
+  // Save gatewayOrderId / paymentId / transactionId if discovered now
+  const discoveredGatewayOrderId = getFirstValue(
+    checkoutOrderDetails?.result?.order_id,
+    checkoutOrderDetails?.result?.data?.order_id,
+    checkoutOrderDetails?.order_id,
+    checkoutOrderDetails?.data?.order_id,
+    webhookData?.order_id,
+    webhookData?.fastrr_order_id,
+    webhookData?.result?.order_id,
+    webhookData?.data?.order_id
+  );
+  if (
+    discoveredGatewayOrderId &&
+    !freshPayment.gatewayOrderId &&
+    String(discoveredGatewayOrderId) !== freshOrder.orderId
+  ) {
+    freshPayment.gatewayOrderId = String(discoveredGatewayOrderId);
+  }
+
+  const discoveredPaymentId = getFirstValue(
+    checkoutOrderDetails?.result?.payment_id,
+    checkoutOrderDetails?.result?.payments?.[0]?.payment_id,
+    checkoutOrderDetails?.result?.payments?.[0]?.id,
+    webhookData?.payment_id,
+    webhookData?.data?.payment_id,
+    webhookData?.data?.payment_details?.payment_id,
+    webhookData?.payment_details?.payment_id
+  );
+  if (discoveredPaymentId && !freshPayment.paymentId) {
+    freshPayment.paymentId = String(discoveredPaymentId);
+  }
+
+  const discoveredTxnId = getFirstValue(
+    checkoutOrderDetails?.result?.transaction_id,
+    checkoutOrderDetails?.result?.payments?.[0]?.transaction_id,
+    webhookData?.transaction_id,
+    webhookData?.data?.transaction_id,
+    webhookData?.data?.payment_details?.transaction_id
+  );
+  if (discoveredTxnId && !freshPayment.transactionId) {
+    freshPayment.transactionId = String(discoveredTxnId);
+  }
 
   // Extract payment type
   const webhookPaymentType = getFirstValue(
@@ -830,7 +1042,11 @@ const syncFastrrOrder = async (
     webhookData?.cart_data?.payment_type,
     webhookData?.cart_data?.payment_method,
     webhookData?.result?.payment_type,
-    webhookData?.result?.payment_method
+    webhookData?.result?.payment_method,
+    webhookData?.data?.payment_type,
+    webhookData?.data?.payment_method,
+    webhookData?.data?.payment_details?.payment_method,
+    webhookData?.payment_details?.payment_method
   );
 
   const fastrrPaymentType = getFirstValue(
@@ -842,30 +1058,41 @@ const syncFastrrOrder = async (
     checkoutOrderDetails?.result?.paymentMode,
     checkoutOrderDetails?.result?.payments?.[0]?.payment_method,
     checkoutOrderDetails?.result?.payments?.[0]?.paymentMethod,
-    checkoutOrderDetails?.payment_type
+    checkoutOrderDetails?.payment_type,
+    checkoutOrderDetails?.data?.payment_type,
+    checkoutOrderDetails?.data?.payment_method
   );
 
-  const cod =
-    isCODPayment(webhookPaymentType) || isCODPayment(fastrrPaymentType);
+  const hasExplicitPaymentType = Boolean(webhookPaymentType || fastrrPaymentType);
+  const cod = hasExplicitPaymentType
+    ? isCODPayment(webhookPaymentType) || isCODPayment(fastrrPaymentType)
+    : freshOrder.paymentMethod === "COD";
   const targetPaymentMethod = cod ? "COD" : "ONLINE";
   const targetPaymentStatus = cod ? "PENDING" : "PAID";
 
   console.log("========================================");
-  console.log("SYNCING FASTRR ORDER:", order.orderId);
+  console.log("SYNCING FASTRR ORDER:", freshOrder.orderId);
   console.log("Determined isCOD:", cod);
   console.log("Target Payment Method:", targetPaymentMethod);
   console.log("Target Payment Status:", targetPaymentStatus);
   console.log("========================================");
 
   // 1. Resolve & save address
-  await resolveAndSaveOrderAddress(order, checkoutOrderDetails, webhookData);
+  await resolveAndSaveOrderAddress(
+    freshOrder,
+    checkoutOrderDetails,
+    webhookData
+  );
 
   // 2. Extract final payable amount, discount, and coupon codes from FastRR
   const finalPayable = getFirstValue(
     checkoutOrderDetails?.result?.total_amount_payable,
     checkoutOrderDetails?.total_amount_payable,
+    checkoutOrderDetails?.data?.total_amount_payable,
     webhookData?.result?.total_amount_payable,
     webhookData?.total_amount_payable,
+    webhookData?.data?.total_amount_payable,
+    webhookData?.data?.order_amount,
     webhookData?.cart_data?.total_amount_payable,
     webhookData?.amount
   );
@@ -878,7 +1105,8 @@ const syncFastrrOrder = async (
     webhookData?.result?.total_discount,
     webhookData?.result?.coupon_discount,
     webhookData?.total_discount,
-    webhookData?.coupon_discount
+    webhookData?.coupon_discount,
+    webhookData?.data?.total_discount
   );
 
   const subtotalPrice = getFirstValue(
@@ -886,6 +1114,7 @@ const syncFastrrOrder = async (
     checkoutOrderDetails?.subtotal_price,
     webhookData?.result?.subtotal_price,
     webhookData?.subtotal_price,
+    webhookData?.data?.subtotal_price,
     webhookData?.cart_data?.subtotal_price
   );
 
@@ -893,7 +1122,8 @@ const syncFastrrOrder = async (
     checkoutOrderDetails?.result?.coupon_codes ||
     checkoutOrderDetails?.coupon_codes ||
     webhookData?.result?.coupon_codes ||
-    webhookData?.coupon_codes;
+    webhookData?.coupon_codes ||
+    webhookData?.data?.coupon_codes;
 
   let couponCode = null;
   if (Array.isArray(rawCouponCodes) && rawCouponCodes.length > 0) {
@@ -907,7 +1137,7 @@ const syncFastrrOrder = async (
     Number.isFinite(Number(subtotalPrice)) &&
     Number(subtotalPrice) > 0
   ) {
-    order.subtotal = Number(subtotalPrice);
+    freshOrder.subtotal = Number(subtotalPrice);
   }
 
   let numericDiscount = 0;
@@ -925,70 +1155,92 @@ const syncFastrrOrder = async (
     Number(finalPayable) > 0
   ) {
     const numericPayable = Number(finalPayable);
-    order.totalAmount = numericPayable;
-    payment.amount = numericPayable;
+    freshOrder.totalAmount = numericPayable;
+    freshPayment.amount = numericPayable;
 
-    if (numericDiscount === 0 && order.subtotal > numericPayable) {
+    if (numericDiscount === 0 && freshOrder.subtotal > numericPayable) {
       numericDiscount = Number(
-        (order.subtotal + (order.shippingCharge || 0) - numericPayable).toFixed(2)
+        (
+          freshOrder.subtotal +
+          (freshOrder.shippingCharge || 0) -
+          numericPayable
+        ).toFixed(2)
       );
       if (numericDiscount < 0) numericDiscount = 0;
     }
-  } else if (numericDiscount > 0 && order.subtotal > 0) {
-    order.totalAmount = Math.max(
+  } else if (numericDiscount > 0 && freshOrder.subtotal > 0) {
+    freshOrder.totalAmount = Math.max(
       0,
-      Number((order.subtotal + (order.shippingCharge || 0) - numericDiscount).toFixed(2))
+      Number(
+        (
+          freshOrder.subtotal +
+          (freshOrder.shippingCharge || 0) -
+          numericDiscount
+        ).toFixed(2)
+      )
     );
-    payment.amount = order.totalAmount;
+    freshPayment.amount = freshOrder.totalAmount;
   }
 
-  order.discount = numericDiscount;
-  order.couponDiscount = numericDiscount;
+  freshOrder.discount = numericDiscount;
+  freshOrder.couponDiscount = numericDiscount;
   if (couponCode) {
-    order.couponCode = couponCode;
+    freshOrder.couponCode = couponCode;
   }
-  order.fastrrSyncedAt = new Date();
+  freshOrder.fastrrSyncedAt = new Date();
 
   console.log("FASTRR FINANCIAL SYNC:", {
-    orderId: order.orderId,
-    subtotal: order.subtotal,
-    discount: order.discount,
-    couponCode: order.couponCode,
-    totalAmount: order.totalAmount,
-    paymentAmount: payment.amount,
+    orderId: freshOrder.orderId,
+    subtotal: freshOrder.subtotal,
+    discount: freshOrder.discount,
+    couponCode: freshOrder.couponCode,
+    totalAmount: freshOrder.totalAmount,
+    paymentAmount: freshPayment.amount,
   });
 
   // 3. Update Payment
-  const alreadyPaid = payment.status === "PAID";
+  const alreadyPaid = freshPayment.status === "PAID";
   if (!alreadyPaid) {
-    payment.status = targetPaymentStatus;
-    payment.failureReason = null;
+    freshPayment.status = targetPaymentStatus;
+    freshPayment.failureReason = null;
     if (!cod) {
-      payment.paidAt = payment.paidAt || new Date();
+      freshPayment.paidAt = freshPayment.paidAt || new Date();
     }
   }
-  payment.paymentMethod = targetPaymentMethod;
-  payment.gateway = cod ? "COD" : "FASTRR";
+  freshPayment.paymentMethod = targetPaymentMethod;
+  freshPayment.gateway = cod ? "COD" : "FASTRR";
   if (webhookData) {
-    payment.gatewayResponse = webhookData;
+    freshPayment.gatewayResponse = webhookData;
   } else if (checkoutOrderDetails) {
-    payment.gatewayResponse = checkoutOrderDetails;
+    freshPayment.gatewayResponse = checkoutOrderDetails;
   }
-  await payment.save();
+  await freshPayment.save();
 
-  // 4. Update Order
-  order.paymentMethod = targetPaymentMethod;
-  order.paymentStatus = targetPaymentStatus;
-  order.orderStatus = "CONFIRMED";
-  await order.save();
+  // 4. Update Order (preserve advanced fulfillment statuses; recover from premature CANCELLED)
+  freshOrder.paymentMethod = targetPaymentMethod;
+  freshOrder.paymentStatus = targetPaymentStatus;
+  if (
+    !["PACKED", "SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"].includes(
+      String(freshOrder.orderStatus || "").toUpperCase()
+    )
+  ) {
+    freshOrder.orderStatus = "CONFIRMED";
+  }
+  if (freshOrder.cancellationReason) {
+    freshOrder.cancellationReason = null;
+  }
+  if (freshOrder.cancelledAt) {
+    freshOrder.cancelledAt = null;
+  }
+  await freshOrder.save();
 
-  // 4. Create Shiprocket Order if not created yet
-  if (!order.shiprocket?.orderId) {
+  // 5. Create Shiprocket Order if not created yet
+  if (!freshOrder.shiprocket?.orderId) {
     try {
       // Ensure address is present before calling Shiprocket
-      if (!order.shippingAddress || !order.shippingAddress.address) {
+      if (!freshOrder.shippingAddress || !freshOrder.shippingAddress.address) {
         await resolveAndSaveOrderAddress(
-          order,
+          freshOrder,
           checkoutOrderDetails,
           webhookData
         );
@@ -996,13 +1248,13 @@ const syncFastrrOrder = async (
 
       const shiprocketPaymentMethod = cod ? "COD" : "ONLINE";
       const shiprocketOrderData = buildShiprocketOrderPayload(
-        order,
+        freshOrder,
         shiprocketPaymentMethod
       );
 
       console.log(
         "CREATING SHIPROCKET ORDER FOR:",
-        order.orderId,
+        freshOrder.orderId,
         "payment_method:",
         shiprocketOrderData.payment_method
       );
@@ -1013,19 +1265,27 @@ const syncFastrrOrder = async (
 
       console.log("Shiprocket Order Created:", shiprocketResponse);
 
-      order.shiprocket.orderId = String(
+      const srOrderId = String(
         shiprocketResponse?.order_id || shiprocketResponse?.orderId || ""
-      );
-      order.shiprocket.shipmentId = String(
-        shiprocketResponse?.shipment_id ||
-        shiprocketResponse?.shipmentId ||
-        ""
-      );
-      order.shiprocket.status = "ORDER_CREATED";
-      order.shiprocket.createdAt =
-        order.shiprocket.createdAt || new Date();
-      order.shiprocket.updatedAt = new Date();
-      await order.save();
+      ).trim();
+      const srShipmentId = String(
+        shiprocketResponse?.shipment_id || shiprocketResponse?.shipmentId || ""
+      ).trim();
+
+      if (srOrderId) {
+        freshOrder.shiprocket.orderId = srOrderId;
+        freshOrder.shiprocket.shipmentId = srShipmentId || null;
+        freshOrder.shiprocket.status = "ORDER_CREATED";
+        freshOrder.shiprocket.createdAt =
+          freshOrder.shiprocket.createdAt || new Date();
+        freshOrder.shiprocket.updatedAt = new Date();
+        await freshOrder.save();
+      } else {
+        console.error(
+          "Shiprocket response missing order_id:",
+          shiprocketResponse
+        );
+      }
     } catch (srErr) {
       console.error(
         "Shiprocket order creation failed in syncFastrrOrder:",
@@ -1034,9 +1294,9 @@ const syncFastrrOrder = async (
     }
   }
 
-  // 5. Trigger WhatsApp notification
+  // 6. Trigger WhatsApp notification
   whatsappService
-    .sendOrderStatusNotification(order, "CONFIRMED")
+    .sendOrderStatusNotification(freshOrder, "CONFIRMED")
     .catch((waErr) =>
       console.error(
         "WhatsApp confirmation notification error:",
@@ -1044,7 +1304,49 @@ const syncFastrrOrder = async (
       )
     );
 
-  return order;
+  // Reflect updated fields back onto caller's in-memory references as well
+  Object.assign(order, freshOrder.toObject ? freshOrder.toObject() : {});
+  order.paymentMethod = freshOrder.paymentMethod;
+  order.paymentStatus = freshOrder.paymentStatus;
+  order.orderStatus = freshOrder.orderStatus;
+  order.shippingAddress = freshOrder.shippingAddress;
+  order.shiprocket = freshOrder.shiprocket;
+  order.fastrrSyncedAt = freshOrder.fastrrSyncedAt;
+  order.cancellationReason = freshOrder.cancellationReason;
+  order.cancelledAt = freshOrder.cancelledAt;
+
+  payment.status = freshPayment.status;
+  payment.paymentMethod = freshPayment.paymentMethod;
+  payment.gatewayOrderId = freshPayment.gatewayOrderId;
+  payment.paidAt = freshPayment.paidAt;
+
+  return freshOrder;
+};
+
+const syncFastrrOrder = async (
+  order,
+  payment,
+  checkoutOrderDetails = null,
+  webhookData = null
+) => {
+  if (!order || !payment) return null;
+
+  const lockKey = String(order._id || order.orderId);
+  const previous = inFlightSyncs.get(lockKey) || Promise.resolve();
+  const current = previous
+    .catch(() => {})
+    .then(() =>
+      performSyncFastrrOrder(order, payment, checkoutOrderDetails, webhookData)
+    );
+  inFlightSyncs.set(lockKey, current);
+
+  try {
+    return await current;
+  } finally {
+    if (inFlightSyncs.get(lockKey) === current) {
+      inFlightSyncs.delete(lockKey);
+    }
+  }
 };
 
 // =====================================================
@@ -1153,13 +1455,26 @@ const createPayment = async (req, res) => {
         status: "PROCESSING",
       });
     } else {
+      // Preserve previous gatewayOrderIds so delayed webhooks from earlier attempts still match
+      const prevIds = Array.isArray(payment.previousGatewayOrderIds)
+        ? [...payment.previousGatewayOrderIds]
+        : [];
+      if (payment.gatewayOrderId && !prevIds.includes(payment.gatewayOrderId)) {
+        prevIds.push(payment.gatewayOrderId);
+      }
+      if (payment.checkoutToken && !prevIds.includes(payment.checkoutToken)) {
+        prevIds.push(payment.checkoutToken);
+      }
+
       // Existing payment ko reset karo for retry
+      payment.previousGatewayOrderIds = prevIds;
       payment.amount = amount;
       payment.paymentMethod = order.paymentMethod;
       payment.gateway = "FASTRR";
       payment.status = "PROCESSING";
       payment.failureReason = null;
       payment.gatewayOrderId = null;
+      payment.checkoutToken = null;
       payment.paymentId = null;
       payment.transactionId = null;
       await payment.save();
@@ -1168,33 +1483,33 @@ const createPayment = async (req, res) => {
     // Prepare FastRR items
     const items = [];
     for (const item of order.items) {
-      if (!item.variantId) {
-        throw new Error(`Variant ID missing for order item: ${item.name}`);
-      }
-
       const product = item.product;
       if (!product) {
         throw new Error(`Product missing for order item: ${item.name}`);
       }
 
-      const variant = product.variants?.id(item.variantId);
-      if (!variant) {
+      const variant = item.variantId
+        ? product.variants?.id(item.variantId)
+        : null;
+      if (item.variantId && !variant) {
         throw new Error(`Variant not found for order item: ${item.name}`);
       }
 
-      if (!variant.shiprocketId) {
-        throw new Error(`Shiprocket variant ID missing for: ${item.name}`);
+      const resolvedShiprocketId =
+        variant?.shiprocketId || product.shiprocketId;
+      if (!resolvedShiprocketId) {
+        throw new Error(`Shiprocket variant/product ID missing for: ${item.name}`);
       }
 
       const itemPrice = Number(
         item.price ??
-        variant.salePrice ??
+        variant?.salePrice ??
         product.salePrice ??
         product.price ??
         0
       );
 
-      const itemName = variant.title
+      const itemName = variant?.title
         ? `${product.name} - ${variant.title}`
         : product.name || item.name || "Sweet Item";
 
@@ -1212,7 +1527,7 @@ const createPayment = async (req, res) => {
       }
 
       items.push({
-        variant_id: String(variant.shiprocketId),
+        variant_id: String(resolvedShiprocketId),
         quantity: Number(item.quantity),
         catalog_data: {
           price: itemPrice,
@@ -1365,6 +1680,7 @@ const createPayment = async (req, res) => {
     }
 
     payment.gatewayOrderId = gatewayOrderId ? String(gatewayOrderId) : null;
+    payment.checkoutToken = String(checkoutToken);
     payment.gatewayResponse = fastrrResponse;
     payment.status = "PROCESSING";
     await payment.save();
@@ -1403,25 +1719,422 @@ const createPayment = async (req, res) => {
 };
 
 // =====================================================
+// HELPER: FIND PAYMENT BY ANY IDENTIFIER
+// =====================================================
+
+const findPaymentByAnyIdentifier = async ({
+  paymentId = null,
+  orderId = null,
+  gatewayOrderId = null,
+  checkoutToken = null,
+} = {}) => {
+  let payment = null;
+
+  if (paymentId && mongoose.isValidObjectId(paymentId)) {
+    payment = await Payment.findById(paymentId);
+  }
+  if (!payment && gatewayOrderId) {
+    const gwId = String(gatewayOrderId).trim();
+    payment = await Payment.findOne({
+      $or: [
+        { gatewayOrderId: gwId },
+        { previousGatewayOrderIds: gwId },
+        { transactionId: gwId },
+      ],
+    });
+  }
+  if (!payment && orderId) {
+    payment = await Payment.findOne({ orderId: String(orderId).trim() });
+  }
+  if (!payment && checkoutToken) {
+    const tok = String(checkoutToken).trim();
+    payment = await Payment.findOne({
+      $or: [{ checkoutToken: tok }, { previousGatewayOrderIds: tok }],
+    });
+  }
+
+  return payment;
+};
+
+// =====================================================
+// HELPER: AUTO-CREATE ORDER & PAYMENT FROM FASTRR DATA
+// Used when FastRR completes a checkout whose Order/Payment
+// does not exist locally yet (e.g., Express/Buy-Now or
+// missed pre-checkout order creation).
+// =====================================================
+
+const createOrderAndPaymentFromFastRR = async (
+  gatewayOrderId,
+  checkoutDetails = null,
+  webhookData = null
+) => {
+  const src = checkoutDetails?.result || checkoutDetails?.data || checkoutDetails || {};
+  const wh = webhookData?.result || webhookData?.data || webhookData || {};
+
+  const platformOrderId = getFirstValue(
+    extractOrderIdFromRedirectUrl(src?.redirect_url),
+    extractOrderIdFromRedirectUrl(wh?.redirect_url),
+    src?.platform_order_id,
+    src?.custom_order_id,
+    wh?.platform_order_id,
+    wh?.custom_order_id
+  );
+
+  // Guard: check if Order already exists for this orderId or gatewayOrderId
+  if (gatewayOrderId) {
+    const existingPay = await Payment.findOne({
+      $or: [
+        { gatewayOrderId: String(gatewayOrderId) },
+        { previousGatewayOrderIds: String(gatewayOrderId) },
+      ],
+    });
+    if (existingPay) {
+      const existingOrd = await Order.findById(existingPay.order).populate(
+        "items.product"
+      );
+      if (existingOrd) {
+        return { order: existingOrd, payment: existingPay };
+      }
+    }
+  }
+
+  if (platformOrderId) {
+    const existingOrd = await Order.findOne({
+      orderId: String(platformOrderId),
+    }).populate("items.product");
+    if (existingOrd) {
+      let existingPay = await Payment.findOne({ order: existingOrd._id });
+      if (!existingPay) {
+        existingPay = await Payment.create({
+          order: existingOrd._id,
+          orderId: existingOrd.orderId,
+          user: existingOrd.user || null,
+          isGuest: existingOrd.isGuest,
+          guestId: existingOrd.guestId || null,
+          amount: existingOrd.totalAmount,
+          currency: "INR",
+          paymentMethod: existingOrd.paymentMethod,
+          gateway: "FASTRR",
+          gatewayOrderId: gatewayOrderId ? String(gatewayOrderId) : null,
+          status: "PROCESSING",
+        });
+        existingOrd.paymentId = existingPay._id;
+        await existingOrd.save();
+      }
+      return { order: existingOrd, payment: existingPay };
+    }
+  }
+
+  const rawItems =
+    src?.cart_data?.items ||
+    src?.items ||
+    src?.line_items ||
+    src?.order_items ||
+    wh?.cart_data?.items ||
+    wh?.items ||
+    wh?.line_items ||
+    wh?.order_items ||
+    [];
+
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    return null;
+  }
+
+  const orderItems = [];
+  let shippingCharge = 0;
+  let computedSubtotal = 0;
+  let fallbackProduct = null;
+
+  for (const rawItem of rawItems) {
+    const itemNameRaw = String(
+      rawItem?.catalog_data?.name ||
+        rawItem?.name ||
+        rawItem?.title ||
+        ""
+    ).trim();
+    const rawVariantId = getFirstValue(
+      rawItem?.variant_id,
+      rawItem?.variantId
+    );
+
+    if (
+      String(rawVariantId) === "9999999999" ||
+      /delivery\s*charges?/i.test(itemNameRaw) ||
+      /shipping\s*charges?/i.test(itemNameRaw)
+    ) {
+      const qty = Math.max(1, Number(rawItem?.quantity || rawItem?.units || 1));
+      const p = Number(
+        rawItem?.catalog_data?.price ?? rawItem?.price ?? rawItem?.selling_price ?? 0
+      );
+      if (Number.isFinite(p) && p > 0) {
+        shippingCharge += p * qty;
+      }
+      continue;
+    }
+
+    let product = null;
+    let variant = null;
+
+    if (rawVariantId && Number.isFinite(Number(rawVariantId))) {
+      product = await Product.findOne({
+        "variants.shiprocketId": Number(rawVariantId),
+      });
+      if (product) {
+        variant = product.variants.find(
+          (v) => Number(v.shiprocketId) === Number(rawVariantId)
+        );
+      } else {
+        product = await Product.findOne({
+          shiprocketId: Number(rawVariantId),
+        });
+      }
+    }
+
+    if (!product && rawItem?.sku) {
+      product = await Product.findOne({
+        "variants.sku": String(rawItem.sku).trim(),
+      });
+      if (product) {
+        variant = product.variants.find(
+          (v) => String(v.sku).trim() === String(rawItem.sku).trim()
+        );
+      }
+    }
+
+    const rawProdId = getFirstValue(rawItem?.product_id, rawItem?.productId);
+    if (!product && rawProdId) {
+      if (mongoose.isValidObjectId(rawProdId)) {
+        product = await Product.findById(rawProdId);
+      } else if (Number.isFinite(Number(rawProdId))) {
+        product = await Product.findOne({ shiprocketId: Number(rawProdId) });
+      }
+    }
+
+    if (!product) {
+      if (!fallbackProduct) {
+        fallbackProduct = await Product.findOne();
+      }
+      product = fallbackProduct;
+    }
+
+    if (!product) {
+      return null;
+    }
+
+    const quantity = Math.max(
+      1,
+      Number(rawItem?.quantity || rawItem?.units || 1)
+    );
+    const price = Math.max(
+      0,
+      Number(
+        rawItem?.catalog_data?.price ??
+          rawItem?.price ??
+          rawItem?.selling_price ??
+          variant?.salePrice ??
+          product.salePrice ??
+          0
+      )
+    );
+    const total = price * quantity;
+    computedSubtotal += total;
+
+    orderItems.push({
+      product: product._id,
+      variantId: variant ? variant._id : null,
+      name:
+        itemNameRaw ||
+        (variant ? `${product.name} - ${variant.title}` : product.name),
+      sku:
+        String(rawItem?.sku || "").trim() ||
+        (variant ? String(variant.sku || "").trim() : "") ||
+        product._id.toString(),
+      quantity,
+      price,
+      total,
+      weight: variant ? Number(variant.weight || 0) : 0,
+      length: variant ? Number(variant.length || 0) : 0,
+      breadth: variant ? Number(variant.breadth || 0) : 0,
+      height: variant ? Number(variant.height || 0) : 0,
+    });
+  }
+
+  if (orderItems.length === 0) {
+    return null;
+  }
+
+  const finalPayable = Number(
+    getFirstValue(
+      src?.total_amount_payable,
+      wh?.total_amount_payable,
+      wh?.order_amount,
+      wh?.amount,
+      computedSubtotal + shippingCharge
+    )
+  );
+  const totalAmount =
+    Number.isFinite(finalPayable) && finalPayable > 0
+      ? finalPayable
+      : computedSubtotal + shippingCharge;
+
+  const addrCandidate =
+    extractNestedAddress(checkoutDetails) || extractNestedAddress(webhookData);
+  const customerObj =
+    src?.customer_details ||
+    src?.customer ||
+    wh?.customer_details ||
+    wh?.customer ||
+    null;
+  const parsedAddress = parseAddressData(addrCandidate, customerObj);
+
+  const phoneToMatch =
+    parsedAddress?.phone ||
+    customerObj?.phone ||
+    customerObj?.mobile ||
+    null;
+  let matchedUser = null;
+  if (phoneToMatch && phoneToMatch !== "9999999999") {
+    matchedUser = await findUserByPhone(phoneToMatch);
+  }
+
+  const paymentType = getFirstValue(
+    wh?.payment_type,
+    wh?.paymentType,
+    wh?.payment_method,
+    src?.payment_type,
+    src?.payment_method
+  );
+  const cod = isCODPayment(paymentType);
+
+  const resolvedOrderId =
+    platformOrderId ||
+    `WMS-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+
+  const order = await Order.create({
+    user: matchedUser ? matchedUser._id : null,
+    isGuest: !matchedUser,
+    guestId: matchedUser ? null : `fastrr_${Date.now()}`,
+    orderId: resolvedOrderId,
+    items: orderItems,
+    subtotal: computedSubtotal,
+    shippingCharge,
+    totalAmount,
+    paymentMethod: cod ? "COD" : "ONLINE",
+    paymentStatus: "PROCESSING",
+    orderStatus: "PENDING",
+    shippingAddress: parsedAddress || null,
+  });
+
+  const payment = await Payment.create({
+    order: order._id,
+    orderId: order.orderId,
+    user: order.user || null,
+    isGuest: order.isGuest,
+    guestId: order.guestId || null,
+    amount: totalAmount,
+    currency: "INR",
+    paymentMethod: order.paymentMethod,
+    gateway: cod ? "COD" : "FASTRR",
+    gatewayOrderId: gatewayOrderId ? String(gatewayOrderId) : null,
+    status: "PROCESSING",
+    gatewayResponse: webhookData || checkoutDetails,
+  });
+
+  order.paymentId = payment._id;
+  await order.save();
+
+  const populatedOrder = await Order.findById(order._id).populate(
+    "items.product"
+  );
+  console.log(
+    `[FastRR AutoCreate] Created Order ${order.orderId} & Payment ${payment._id} from FastRR gatewayOrderId=${gatewayOrderId}`
+  );
+  return { order: populatedOrder || order, payment };
+};
+
+// =====================================================
+// HELPER: POLL FASTRR SETTLEMENT ONCE IF IN-FLIGHT
+// =====================================================
+
+const pollFastRRSettlement = async (gatewayOrderId, order) => {
+  let checkoutDetails = await fetchFastRROrderDetails(String(gatewayOrderId));
+  let isSuccess = isPaymentSuccessful(null, checkoutDetails, null);
+
+  const cdStatus = String(
+    checkoutDetails?.result?.status ||
+      checkoutDetails?.result?.payment_status ||
+      checkoutDetails?.status ||
+      checkoutDetails?.payment_status ||
+      ""
+  )
+    .trim()
+    .toUpperCase();
+
+  if (
+    !isSuccess &&
+    !isPaymentFailed(null, checkoutDetails, null) &&
+    order?.paymentMethod === "ONLINE" &&
+    ["INITIATED", "PROCESSING", "PENDING", "CREATED", ""].includes(cdStatus)
+  ) {
+    console.log(
+      `[FastRR Poll] Order ${order.orderId} is ${cdStatus || "PENDING"}, waiting 2s for settlement...`
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    try {
+      checkoutDetails = await fetchFastRROrderDetails(String(gatewayOrderId));
+      isSuccess = isPaymentSuccessful(null, checkoutDetails, null);
+    } catch (_) {}
+  }
+
+  return { checkoutDetails, isSuccess, cdStatus };
+};
+
+// =====================================================
 // PAYMENT SUCCESS / GET PAYMENT STATUS
 // =====================================================
 
 const paymentSuccess = async (req, res) => {
   try {
     const userId = getUserId(req);
-    const { paymentId, orderId, gatewayOrderId } = req.body;
+    const input = { ...(req.query || {}), ...(req.body || {}) };
+    const paymentId = input.paymentId;
+    const orderId = input.orderId;
+    const gatewayOrderId = getFirstValue(
+      input.gatewayOrderId,
+      input.fastrrOrderId,
+      input.fastrr_order_id,
+      input.order_id
+    );
+    const checkoutToken = getFirstValue(
+      input.checkoutToken,
+      input.token
+    );
 
-    let payment = null;
-    if (paymentId) {
-      payment = await Payment.findById(paymentId);
-    }
+    let payment = await findPaymentByAnyIdentifier({
+      paymentId,
+      orderId,
+      gatewayOrderId,
+      checkoutToken,
+    });
+
     if (!payment && gatewayOrderId) {
-      payment = await Payment.findOne({
-        gatewayOrderId: String(gatewayOrderId),
-      });
-    }
-    if (!payment && orderId) {
-      payment = await Payment.findOne({ orderId });
+      try {
+        const checkoutDetails = await fetchFastRROrderDetails(
+          String(gatewayOrderId)
+        );
+        if (isPaymentSuccessful(null, checkoutDetails, null)) {
+          const created = await createOrderAndPaymentFromFastRR(
+            String(gatewayOrderId),
+            checkoutDetails,
+            null
+          );
+          if (created) {
+            payment = created.payment;
+          }
+        }
+      } catch (err) {
+        console.warn("[PaymentSuccess] FastRR fallback lookup error:", err.message);
+      }
     }
 
     if (!payment) {
@@ -1431,88 +2144,119 @@ const paymentSuccess = async (req, res) => {
       });
     }
 
-    if (payment.user && userId && payment.user.toString() !== userId.toString() && req.user?.role !== "admin") {
+    if (
+      payment.user &&
+      userId &&
+      payment.user.toString() !== userId.toString() &&
+      req.user?.role !== "admin"
+    ) {
       return res.status(403).json({
         success: false,
         message: "Access denied to this payment",
       });
     }
 
-    if (!payment) {
-      return res.status(404).json({
-        success: false,
-        message: "Payment not found",
-      });
+    if (gatewayOrderId && !payment.gatewayOrderId && String(gatewayOrderId) !== payment.orderId) {
+      payment.gatewayOrderId = String(gatewayOrderId);
+      await payment.save();
     }
 
     let order = await Order.findById(payment.order).populate("items.product");
     if (
       order &&
-      payment.gatewayOrderId &&
-      (order.orderStatus !== "CONFIRMED" || !order.shiprocket?.orderId || !order.fastrrSyncedAt)
+      (order.orderStatus !== "CONFIRMED" ||
+        !order.shiprocket?.orderId ||
+        !order.fastrrSyncedAt)
     ) {
-      try {
-        const checkoutDetails = await fetchFastRROrderDetails(
-          String(payment.gatewayOrderId)
-        );
+      if (payment.gatewayOrderId) {
+        try {
+          const { checkoutDetails, isSuccess, cdStatus } =
+            await pollFastRRSettlement(payment.gatewayOrderId, order);
 
-        if (isPaymentSuccessful(null, checkoutDetails, null)) {
-          await syncFastrrOrder(order, payment, checkoutDetails, null);
-          order = await Order.findById(order._id).populate("items.product");
-        } else if (isPaymentFailed(null, checkoutDetails, null)) {
-          console.log(
-            `[PaymentSuccess] Payment explicitly failed/cancelled in FastRR for ${order.orderId}`
+          if (isSuccess) {
+            await syncFastrrOrder(order, payment, checkoutDetails, null);
+            order = await Order.findById(order._id).populate("items.product");
+          } else if (isPaymentFailed(null, checkoutDetails, null)) {
+            console.log(
+              `[PaymentSuccess] Payment explicitly failed/cancelled in FastRR for ${order.orderId}`
+            );
+            await markOrderAndPaymentFailed(
+              order,
+              payment,
+              checkoutDetails?.result?.error ||
+                checkoutDetails?.message ||
+                "Payment cancelled / failed in FastRR",
+              checkoutDetails
+            );
+            order = await Order.findById(order._id).populate("items.product");
+          } else if (
+            order.paymentStatus === "PAID" ||
+            order.orderStatus === "CONFIRMED"
+          ) {
+            await syncFastrrOrder(order, payment, checkoutDetails, null);
+            order = await Order.findById(order._id).populate("items.product");
+          } else if (
+            order.paymentMethod === "ONLINE" &&
+            isStalePendingPayment(order, payment)
+          ) {
+            console.log(
+              `[PaymentSuccess] Stale ONLINE payment abandoned for ${order.orderId} (FastRR status: ${cdStatus}). Marking FAILED.`
+            );
+            await markOrderAndPaymentFailed(
+              order,
+              payment,
+              checkoutDetails?.result?.error ||
+                checkoutDetails?.message ||
+                "Payment not completed / session expired",
+              checkoutDetails
+            );
+            order = await Order.findById(order._id).populate("items.product");
+          } else {
+            console.log(
+              `[PaymentSuccess] Payment for ${order.orderId} still settling (FastRR status: ${cdStatus || "PENDING"}). Keeping PROCESSING.`
+            );
+          }
+        } catch (fastrrErr) {
+          console.warn(
+            "Could not sync with FastRR in paymentSuccess:",
+            fastrrErr.message
           );
-          await markOrderAndPaymentFailed(
-            order,
-            payment,
-            checkoutDetails?.result?.error ||
-              checkoutDetails?.message ||
-              "Payment cancelled / failed in FastRR",
-            checkoutDetails
-          );
-          order = await Order.findById(order._id).populate("items.product");
-        } else if (
-          (order.paymentStatus === "PROCESSING" || order.paymentStatus === "PENDING") &&
-          order.paymentMethod === "ONLINE"
-        ) {
-          // User ne cancel kiya — payment complete nahi hui
-          console.log(
-            `[PaymentSuccess] ONLINE payment not completed for ${order.orderId}, marking FAILED.`
-          );
-          await markOrderAndPaymentFailed(
-            order,
-            payment,
-            checkoutDetails?.result?.error ||
-              checkoutDetails?.message ||
-              "Payment not completed / cancelled by user",
-            checkoutDetails
-          );
-          order = await Order.findById(order._id).populate("items.product");
+          if (
+            (order.paymentStatus === "PAID" ||
+              order.orderStatus === "CONFIRMED") &&
+            !order.shiprocket?.orderId
+          ) {
+            await syncFastrrOrder(order, payment, null, null);
+            order = await Order.findById(order._id).populate("items.product");
+          }
         }
-      } catch (fastrrErr) {
-        console.warn(
-          "Could not sync with FastRR in paymentSuccess:",
-          fastrrErr.message
-        );
+      } else if (
+        (order.paymentStatus === "PAID" ||
+          order.orderStatus === "CONFIRMED") &&
+        !order.shiprocket?.orderId
+      ) {
+        await syncFastrrOrder(order, payment, null, null);
+        order = await Order.findById(order._id).populate("items.product");
       }
     }
+
+    const freshPayment = await Payment.findById(payment._id);
 
     return res.status(200).json({
       success: true,
       message: "Payment status retrieved successfully",
       order,
       payment: {
-        id: payment._id,
-        orderId: payment.orderId,
-        amount: payment.amount,
-        status: payment.status,
-        paymentMethod: payment.paymentMethod,
-        paymentId: payment.paymentId,
-        transactionId: payment.transactionId,
-        gateway: payment.gateway,
-        gatewayOrderId: payment.gatewayOrderId,
-        paidAt: payment.paidAt,
+        id: (freshPayment || payment)._id,
+        orderId: (freshPayment || payment).orderId,
+        amount: (freshPayment || payment).amount,
+        status: (freshPayment || payment).status,
+        paymentMethod: (freshPayment || payment).paymentMethod,
+        paymentId: (freshPayment || payment).paymentId,
+        transactionId: (freshPayment || payment).transactionId,
+        gateway: (freshPayment || payment).gateway,
+        gatewayOrderId: (freshPayment || payment).gatewayOrderId,
+        paidAt: (freshPayment || payment).paidAt,
       },
     });
   } catch (error) {
@@ -1533,10 +2277,18 @@ const paymentSuccess = async (req, res) => {
 
 const verifyPayment = async (req, res) => {
   try {
-    const userId = getUserId(req);
-    const { orderId, paymentId } = req.body;
+    const input = { ...(req.query || {}), ...(req.body || {}) };
+    const orderId = input.orderId;
+    const paymentId = input.paymentId;
+    const gatewayOrderId = getFirstValue(
+      input.gatewayOrderId,
+      input.fastrrOrderId,
+      input.fastrr_order_id,
+      input.order_id
+    );
+    const checkoutToken = getFirstValue(input.checkoutToken, input.token);
 
-    if (!orderId && !paymentId) {
+    if (!orderId && !paymentId && !gatewayOrderId) {
       return res.status(400).json({
         success: false,
         message: "orderId or paymentId is required",
@@ -1545,18 +2297,45 @@ const verifyPayment = async (req, res) => {
 
     let order = null;
     if (orderId) {
-      order = await Order.findOne({ orderId: String(orderId) }).populate("items.product");
+      order = await Order.findOne({ orderId: String(orderId) }).populate(
+        "items.product"
+      );
     }
 
-    let payment = null;
-    if (paymentId) {
-      payment = await Payment.findOne({ _id: paymentId });
-    } else if (order) {
+    let payment = await findPaymentByAnyIdentifier({
+      paymentId,
+      orderId: order?.orderId || orderId,
+      gatewayOrderId,
+      checkoutToken,
+    });
+
+    if (!payment && order) {
       payment = await Payment.findOne({ order: order._id });
     }
 
     if (!order && payment) {
       order = await Order.findById(payment.order).populate("items.product");
+    }
+
+    if ((!order || !payment) && gatewayOrderId) {
+      try {
+        const checkoutDetails = await fetchFastRROrderDetails(
+          String(gatewayOrderId)
+        );
+        if (isPaymentSuccessful(null, checkoutDetails, null)) {
+          const created = await createOrderAndPaymentFromFastRR(
+            String(gatewayOrderId),
+            checkoutDetails,
+            null
+          );
+          if (created) {
+            order = created.order;
+            payment = created.payment;
+          }
+        }
+      } catch (err) {
+        console.warn("[Verify] FastRR fallback lookup error:", err.message);
+      }
     }
 
     if (!order) {
@@ -1573,102 +2352,98 @@ const verifyPayment = async (req, res) => {
       });
     }
 
+    if (
+      gatewayOrderId &&
+      !payment.gatewayOrderId &&
+      String(gatewayOrderId) !== order.orderId
+    ) {
+      payment.gatewayOrderId = String(gatewayOrderId);
+      await payment.save();
+    }
+
     // Auto-sync with FastRR if not confirmed or shiprocket order not created yet or not synced
     if (
-      payment.gatewayOrderId &&
-      (order.orderStatus !== "CONFIRMED" || !order.shiprocket?.orderId || !order.fastrrSyncedAt)
+      order.orderStatus !== "CONFIRMED" ||
+      !order.shiprocket?.orderId ||
+      !order.fastrrSyncedAt
     ) {
-      try {
-        console.log("Verifying order with FastRR:", payment.gatewayOrderId);
-        let checkoutDetails = await fetchFastRROrderDetails(
-          String(payment.gatewayOrderId)
-        );
+      if (payment.gatewayOrderId) {
+        try {
+          console.log("Verifying order with FastRR:", payment.gatewayOrderId);
+          const { checkoutDetails, isSuccess, cdStatus } =
+            await pollFastRRSettlement(payment.gatewayOrderId, order);
 
-        let isSuccess = isPaymentSuccessful(null, checkoutDetails, null);
-
-        // If card payment is still INITIATED or PROCESSING, wait 2s and retry once
-        const cdStatus = String(
-          checkoutDetails?.result?.status || checkoutDetails?.status || ""
-        ).toUpperCase();
-        if (
-          !isSuccess &&
-          order.paymentMethod === "ONLINE" &&
-          (cdStatus === "INITIATED" || cdStatus === "PROCESSING" || cdStatus === "")
-        ) {
-          console.log(`[Verify] Waiting 2s for 3DS settlement for ${order.orderId}...`);
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          try {
-            checkoutDetails = await fetchFastRROrderDetails(
-              String(payment.gatewayOrderId)
+          if (isSuccess) {
+            await syncFastrrOrder(order, payment, checkoutDetails, null);
+          } else if (isPaymentFailed(null, checkoutDetails, null)) {
+            console.log(
+              `[Verify] Payment explicitly failed/cancelled in FastRR for order ${order.orderId}`
             );
-            isSuccess = isPaymentSuccessful(null, checkoutDetails, null);
-          } catch (_) {}
-        }
-
-        if (isSuccess) {
-          await syncFastrrOrder(order, payment, checkoutDetails, null);
-        } else if (isPaymentFailed(null, checkoutDetails, null)) {
-          // FastRR ne explicitly failed/cancelled bataya
-          console.log(
-            `[Verify] Payment explicitly failed/cancelled in FastRR for order ${order.orderId}`
-          );
-          await markOrderAndPaymentFailed(
-            order,
-            payment,
-            checkoutDetails?.result?.error ||
-              checkoutDetails?.message ||
-              "Payment cancelled by user",
-            checkoutDetails
-          );
-        } else if (
-          (order.paymentStatus === "PROCESSING" || order.paymentStatus === "PENDING") &&
-          order.paymentMethod === "ONLINE"
-        ) {
-          // User ne checkout modal se cancel kiya — FastRR status INITIATED/PROCESSING mein hai
-          // yani payment complete nahi hui, isliye FAILED mark karo
-          console.log(
-            `[Verify] ONLINE payment not completed for order ${order.orderId} (FastRR status: ${cdStatus}). Marking FAILED.`
-          );
-          await markOrderAndPaymentFailed(
-            order,
-            payment,
-            checkoutDetails?.result?.error ||
-              checkoutDetails?.message ||
-              "Payment not completed / cancelled by user",
-            checkoutDetails
-          );
-        }
-      } catch (fastrrErr) {
-        console.warn(
-          "Could not sync with FastRR in verifyPayment:",
-          fastrrErr.message
-        );
-        // Agar FastRR se connect nahi kar sake aur order PROCESSING mein hai, to bhi fail karo
-        if (
-          (order.paymentStatus === "PROCESSING" || order.paymentStatus === "PENDING") &&
-          order.paymentMethod === "ONLINE"
-        ) {
-          try {
             await markOrderAndPaymentFailed(
               order,
               payment,
-              "Payment not completed / checkout cancelled",
-              null
+              checkoutDetails?.result?.error ||
+                checkoutDetails?.message ||
+                "Payment cancelled by user",
+              checkoutDetails
             );
-          } catch (_) {}
+          } else if (
+            order.paymentStatus === "PAID" ||
+            order.orderStatus === "CONFIRMED"
+          ) {
+            await syncFastrrOrder(order, payment, checkoutDetails, null);
+          } else if (
+            order.paymentMethod === "ONLINE" &&
+            isStalePendingPayment(order, payment)
+          ) {
+            console.log(
+              `[Verify] Stale ONLINE payment not completed for order ${order.orderId} (FastRR status: ${cdStatus}). Marking FAILED.`
+            );
+            await markOrderAndPaymentFailed(
+              order,
+              payment,
+              checkoutDetails?.result?.error ||
+                checkoutDetails?.message ||
+                "Payment not completed / session expired",
+              checkoutDetails
+            );
+          } else {
+            console.log(
+              `[Verify] ONLINE payment still settling for order ${order.orderId} (FastRR status: ${cdStatus || "PENDING"}). Keeping PROCESSING.`
+            );
+          }
+        } catch (fastrrErr) {
+          console.warn(
+            "Could not sync with FastRR in verifyPayment:",
+            fastrrErr.message
+          );
+          if (
+            (order.paymentStatus === "PAID" ||
+              order.orderStatus === "CONFIRMED") &&
+            !order.shiprocket?.orderId
+          ) {
+            await syncFastrrOrder(order, payment, null, null);
+          }
         }
+      } else if (
+        (order.paymentStatus === "PAID" ||
+          order.orderStatus === "CONFIRMED") &&
+        !order.shiprocket?.orderId
+      ) {
+        await syncFastrrOrder(order, payment, null, null);
       }
     }
 
     const updatedOrder = await Order.findById(order._id)
       .populate("items.product")
       .populate("paymentId");
+    const updatedPayment = await Payment.findById(payment._id);
 
     return res.status(200).json({
       success: true,
       message: "Order verified successfully",
       order: updatedOrder,
-      payment,
+      payment: updatedPayment || payment,
     });
   } catch (error) {
     console.error("VERIFY PAYMENT ERROR:", error);
@@ -1690,18 +2465,11 @@ const paymentFailed = async (req, res) => {
     const { paymentId, orderId, gatewayOrderId, reason, failureReason } =
       req.body;
 
-    let payment = null;
-    if (paymentId) {
-      payment = await Payment.findById(paymentId);
-    }
-    if (!payment && gatewayOrderId) {
-      payment = await Payment.findOne({
-        gatewayOrderId: String(gatewayOrderId),
-      });
-    }
-    if (!payment && orderId) {
-      payment = await Payment.findOne({ orderId });
-    }
+    let payment = await findPaymentByAnyIdentifier({
+      paymentId,
+      orderId,
+      gatewayOrderId,
+    });
 
     let order = null;
     if (payment) {
@@ -1727,7 +2495,8 @@ const paymentFailed = async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
-        message: "COD order does not use online payment failure flow. Payment status remains PENDING.",
+        message:
+          "COD order does not use online payment failure flow. Payment status remains PENDING.",
         orderId: order?.orderId || payment?.orderId,
         paymentStatus: order?.paymentStatus || payment?.status || "PENDING",
       });
@@ -1743,11 +2512,43 @@ const paymentFailed = async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
-        message: "Order is already confirmed/paid and cannot be cancelled via this route",
+        message:
+          "Order is already confirmed/paid and cannot be cancelled via this route",
         orderId: order.orderId,
         orderStatus: order.orderStatus,
         paymentStatus: order.paymentStatus,
       });
+    }
+
+    // Double-check FastRR before cancelling: user may have dismissed modal right after payment settled
+    if (payment?.gatewayOrderId && order) {
+      try {
+        const checkoutDetails = await fetchFastRROrderDetails(
+          String(payment.gatewayOrderId)
+        );
+        if (isPaymentSuccessful(null, checkoutDetails, null)) {
+          console.log(
+            `[paymentFailed] FastRR reports payment SUCCESS for ${order.orderId} — syncing instead of cancelling.`
+          );
+          await syncFastrrOrder(order, payment, checkoutDetails, null);
+          const confirmedOrder = await Order.findById(order._id).lean();
+          const confirmedPayment = await Payment.findById(payment._id).lean();
+          return res.status(200).json({
+            success: true,
+            message: "Payment was actually completed and order is confirmed",
+            orderId: confirmedOrder?.orderId,
+            orderStatus: confirmedOrder?.orderStatus || "CONFIRMED",
+            paymentStatus: confirmedOrder?.paymentStatus || "PAID",
+            payment: confirmedPayment,
+            order: confirmedOrder,
+          });
+        }
+      } catch (checkErr) {
+        console.warn(
+          "[paymentFailed] Could not verify with FastRR before cancelling:",
+          checkErr.message
+        );
+      }
     }
 
     // Agar pehle se FAILED/CANCELLED hai toh idempotent response do
@@ -1788,7 +2589,9 @@ const paymentFailed = async (req, res) => {
 
     // Fresh data fetch karo DB se — stale in-memory values avoid karne ke liye
     const updatedOrder = order ? await Order.findById(order._id).lean() : null;
-    const updatedPayment = payment ? await Payment.findById(payment._id).lean() : null;
+    const updatedPayment = payment
+      ? await Payment.findById(payment._id).lean()
+      : null;
 
     return res.status(200).json({
       success: true,
@@ -1891,68 +2694,166 @@ const fastrrWebhook = async (req, res) => {
 
     console.log("Webhook Data:", JSON.stringify(webhookData, null, 2));
 
-    const webhookOrderId = getFirstValue(
+    const gatewayCandidateId = getFirstValue(
       webhookData?.order_id,
       webhookData?.orderId,
-      webhookData?.platform_order_id,
-      webhookData?.platformOrderId,
       webhookData?.fastrr_order_id,
+      webhookData?.fastrrOrderId,
       webhookData?.result?.order_id,
       webhookData?.result?.orderId,
-      webhookData?.result?.platform_order_id
+      webhookData?.data?.order_id,
+      webhookData?.data?.orderId,
+      webhookData?.data?.fastrr_order_id,
+      webhookData?.order?.order_id
     );
 
-    if (!webhookOrderId) {
+    const platformOrderId = getFirstValue(
+      webhookData?.platform_order_id,
+      webhookData?.platformOrderId,
+      webhookData?.custom_order_id,
+      webhookData?.customOrderId,
+      webhookData?.result?.platform_order_id,
+      webhookData?.data?.platform_order_id,
+      webhookData?.data?.custom_order_id,
+      extractOrderIdFromRedirectUrl(webhookData?.redirect_url),
+      extractOrderIdFromRedirectUrl(webhookData?.result?.redirect_url),
+      extractOrderIdFromRedirectUrl(webhookData?.data?.redirect_url)
+    );
+
+    const checkoutToken = getFirstValue(
+      webhookData?.token,
+      webhookData?.checkout_token,
+      webhookData?.checkoutToken,
+      webhookData?.cart_id,
+      webhookData?.result?.token,
+      webhookData?.data?.token,
+      webhookData?.data?.cart_id
+    );
+
+    const transactionId = getFirstValue(
+      webhookData?.transaction_id,
+      webhookData?.transactionId,
+      webhookData?.data?.transaction_id,
+      webhookData?.data?.payment_details?.transaction_id
+    );
+
+    const webhookOrderId = gatewayCandidateId || platformOrderId || transactionId;
+
+    if (!webhookOrderId && !checkoutToken) {
       return res.status(400).json({
         success: false,
         message: "order_id is missing from webhook",
       });
     }
 
-    let payment = await Payment.findOne({
-      gatewayOrderId: String(webhookOrderId),
+    let payment = await findPaymentByAnyIdentifier({
+      orderId: platformOrderId,
+      gatewayOrderId: gatewayCandidateId || transactionId,
+      checkoutToken,
     });
 
-    if (!payment) {
-      payment = await Payment.findOne({
-        orderId: String(webhookOrderId),
-      });
+    let checkoutOrderDetails = null;
+    const lookupGatewayId =
+      payment?.gatewayOrderId ||
+      (gatewayCandidateId ? String(gatewayCandidateId) : null);
+
+    // Fetch authoritative FastRR details when needed (to resolve missing payment/order or verify status)
+    if (lookupGatewayId) {
+      try {
+        checkoutOrderDetails = await fetchFastRROrderDetails(
+          String(lookupGatewayId)
+        );
+      } catch (checkoutDetailsError) {
+        console.warn(
+          "Unable to fetch FastRR checkout order details in webhook:",
+          checkoutDetailsError?.response?.data || checkoutDetailsError.message
+        );
+      }
     }
 
-    if (!payment) {
-      payment = await Payment.findOne({
-        transactionId: String(webhookOrderId),
-      });
-    }
-
-    if (!payment) {
-      console.error(
-        "Payment not found for FastRR webhook:",
-        webhookOrderId
+    // Retry Payment lookup using details from fetchFastRROrderDetails (e.g. redirect_url / platform_order_id / token)
+    if (!payment && checkoutOrderDetails) {
+      const cdPlatformOrderId = getFirstValue(
+        extractOrderIdFromRedirectUrl(checkoutOrderDetails?.result?.redirect_url),
+        extractOrderIdFromRedirectUrl(checkoutOrderDetails?.redirect_url),
+        checkoutOrderDetails?.result?.platform_order_id,
+        checkoutOrderDetails?.platform_order_id,
+        checkoutOrderDetails?.data?.platform_order_id
       );
-      return res.status(404).json({
-        success: false,
-        message: "Payment not found for webhook order",
+      const cdToken = getFirstValue(
+        checkoutOrderDetails?.result?.token,
+        checkoutOrderDetails?.token
+      );
+      payment = await findPaymentByAnyIdentifier({
+        orderId: cdPlatformOrderId,
+        gatewayOrderId: lookupGatewayId,
+        checkoutToken: cdToken,
       });
     }
 
-    const order = await Order.findById(payment.order).populate(
-      "items.product"
-    );
+    // Fallback: match by customer phone + amount on a recent PROCESSING/PENDING ONLINE payment
+    if (!payment) {
+      const whPhone = normalizePhone(
+        getFirstValue(
+          webhookData?.phone,
+          webhookData?.customer_details?.phone,
+          webhookData?.customer?.phone,
+          webhookData?.shipping_address?.phone,
+          webhookData?.data?.customer_details?.phone,
+          webhookData?.data?.customer?.phone,
+          webhookData?.data?.shipping_address?.phone,
+          checkoutOrderDetails?.result?.shipping_address?.phone,
+          checkoutOrderDetails?.result?.customer_details?.phone
+        )
+      );
+      if (whPhone && whPhone !== "9999999999") {
+        const recentOrders = await Order.find({
+          paymentMethod: "ONLINE",
+          paymentStatus: { $in: ["PROCESSING", "PENDING"] },
+          "shippingAddress.phone": whPhone,
+          createdAt: { $gte: new Date(Date.now() - 2 * 60 * 60 * 1000) },
+        })
+          .sort({ createdAt: -1 })
+          .limit(5);
 
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: "Order not found for payment",
-      });
+        if (recentOrders.length === 1) {
+          payment = await Payment.findOne({ order: recentOrders[0]._id });
+        } else if (recentOrders.length > 1) {
+          const whAmt = Number(
+            getFirstValue(
+              webhookData?.total_amount_payable,
+              webhookData?.amount,
+              webhookData?.data?.order_amount,
+              checkoutOrderDetails?.result?.total_amount_payable
+            )
+          );
+          const matchedOrd = recentOrders.find(
+            (o) =>
+              Number.isFinite(whAmt) &&
+              Math.abs(Number(o.totalAmount) - whAmt) <= 1.0
+          );
+          if (matchedOrd) {
+            payment = await Payment.findOne({ order: matchedOrd._id });
+          }
+        }
+      }
     }
+
+    let order = payment
+      ? await Order.findById(payment.order).populate("items.product")
+      : null;
 
     const status = String(
       getFirstValue(
         webhookData?.status,
         webhookData?.result?.status,
+        webhookData?.data?.status,
         webhookData?.payment_status,
-        webhookData?.result?.payment_status
+        webhookData?.result?.payment_status,
+        webhookData?.data?.payment_status,
+        webhookData?.data?.payment_details?.payment_status,
+        webhookData?.order_status,
+        webhookData?.data?.order_status
       ) || ""
     )
       .trim()
@@ -1961,15 +2862,99 @@ const fastrrWebhook = async (req, res) => {
     const paymentType = getFirstValue(
       webhookData?.payment_type,
       webhookData?.paymentType,
+      webhookData?.payment_method,
       webhookData?.result?.payment_type,
-      webhookData?.result?.paymentType
+      webhookData?.result?.paymentType,
+      webhookData?.data?.payment_type,
+      webhookData?.data?.payment_method,
+      webhookData?.data?.payment_details?.payment_method,
+      checkoutOrderDetails?.result?.payment_type,
+      checkoutOrderDetails?.result?.payment_method
     );
+
+    const webhookPaymentStatusOnly = String(
+      getFirstValue(
+        webhookData?.payment_status,
+        webhookData?.result?.payment_status,
+        webhookData?.data?.payment_status,
+        webhookData?.data?.payment_details?.payment_status,
+        webhookData?.payment_details?.payment_status
+      ) || ""
+    )
+      .trim()
+      .toUpperCase();
+
+    const isExplicitPendingOnlinePayment =
+      !isCODPayment(paymentType) &&
+      ["PENDING", "INITIATED", "PROCESSING", "CREATED", "ATTEMPTED"].includes(
+        webhookPaymentStatusOnly
+      );
+
+    // Determine authoritative success/failure across webhook + checkoutOrderDetails
+    const detailsShowSuccess = checkoutOrderDetails
+      ? isPaymentSuccessful(null, checkoutOrderDetails, null)
+      : false;
+    const webhookShowsSuccess = isPaymentSuccessful(status, null, webhookData);
+    const isSuccess = isExplicitPendingOnlinePayment
+      ? detailsShowSuccess
+      : detailsShowSuccess || webhookShowsSuccess;
+
+    const isFailed =
+      !isSuccess &&
+      (isPaymentFailed(status, null, webhookData) ||
+        (checkoutOrderDetails &&
+          isPaymentFailed(null, checkoutOrderDetails, null)));
+
+    // If no existing Order/Payment in DB yet and FastRR reports success/placed order,
+    // auto-create both in DB so the order is never lost!
+    if ((!payment || !order) && isSuccess) {
+      const created = await createOrderAndPaymentFromFastRR(
+        lookupGatewayId || String(webhookOrderId),
+        checkoutOrderDetails,
+        webhookData
+      );
+      if (created) {
+        order = created.order;
+        payment = created.payment;
+      }
+    }
+
+    if (!payment || !order) {
+      if (!isSuccess && !isFailed) {
+        // Harmless intermediate webhook (e.g. checkout.initiated before order exists)
+        return res.status(200).json({
+          success: true,
+          message: "Intermediate FastRR webhook acknowledged (no local order yet)",
+          status,
+        });
+      }
+      console.error(
+        "Payment or Order not found for FastRR webhook:",
+        webhookOrderId
+      );
+      return res.status(404).json({
+        success: false,
+        message: "Payment not found for webhook order",
+      });
+    }
+
+    // Persist discovered gatewayOrderId if missing
+    if (
+      gatewayCandidateId &&
+      !payment.gatewayOrderId &&
+      String(gatewayCandidateId) !== order.orderId
+    ) {
+      payment.gatewayOrderId = String(gatewayCandidateId);
+      await payment.save();
+    }
 
     const totalAmount = Number(
       getFirstValue(
         webhookData?.total_amount_payable,
         webhookData?.totalAmountPayable,
         webhookData?.amount,
+        webhookData?.data?.total_amount_payable,
+        webhookData?.data?.order_amount,
         webhookData?.result?.total_amount_payable
       )
     );
@@ -1986,25 +2971,10 @@ const fastrrWebhook = async (req, res) => {
     }
 
     // SUCCESS CASE
-    if (isPaymentSuccessful(status, null, webhookData)) {
+    if (isSuccess) {
       console.log("FASTRR SUCCESS WEBHOOK for order:", order.orderId);
 
-      let checkoutOrderDetails = null;
-      try {
-        if (payment.gatewayOrderId) {
-          checkoutOrderDetails = await fetchFastRROrderDetails(
-            String(payment.gatewayOrderId)
-          );
-        }
-      } catch (checkoutDetailsError) {
-        console.warn(
-          "Unable to fetch FastRR checkout order details in webhook:",
-          checkoutDetailsError?.response?.data ||
-            checkoutDetailsError.message
-        );
-      }
-
-      await syncFastrrOrder(
+      const syncedOrder = await syncFastrrOrder(
         order,
         payment,
         checkoutOrderDetails,
@@ -2014,23 +2984,24 @@ const fastrrWebhook = async (req, res) => {
       return res.status(200).json({
         success: true,
         message: "FastRR order webhook processed successfully",
-        orderId: order.orderId,
+        orderId: (syncedOrder || order).orderId,
         paymentId: payment._id,
-        paymentMethod: order.paymentMethod,
-        paymentStatus: order.paymentStatus,
-        orderStatus: order.orderStatus,
-        shippingAddress: order.shippingAddress,
-        shiprocket: order.shiprocket,
+        paymentMethod: (syncedOrder || order).paymentMethod,
+        paymentStatus: (syncedOrder || order).paymentStatus,
+        orderStatus: (syncedOrder || order).orderStatus,
+        shippingAddress: (syncedOrder || order).shippingAddress,
+        shiprocket: (syncedOrder || order).shiprocket,
       });
     }
 
-    // FAILED CASE
-    if (isPaymentFailed(status, null, webhookData)) {
+    // FAILED CASE (ONLY when FastRR explicitly reports failure/cancellation)
+    if (isFailed) {
       console.log("FASTRR FAILURE WEBHOOK for order:", order.orderId);
       const failReason = getFirstValue(
         webhookData?.message,
         webhookData?.error,
         webhookData?.failure_reason,
+        webhookData?.data?.failure_reason,
         "FastRR checkout/payment failed"
       );
 
@@ -2046,26 +3017,36 @@ const fastrrWebhook = async (req, res) => {
       });
     }
 
-    // PROCESSING / PENDING CASE — webhook mein PROCESSING ya koi aur unknown status aaya
-    // Agar ONLINE order hai aur payment success nahi hui to FAILED mark karo
+    // NON-TERMINAL / INTERMEDIATE CASE (INITIATED, PROCESSING, PENDING, checkout.initiated, etc.)
+    // NEVER mark ONLINE orders FAILED on intermediate webhooks!
     if (order.paymentMethod === "ONLINE") {
+      if (
+        payment.status !== "PAID" &&
+        order.paymentStatus !== "PAID" &&
+        order.orderStatus !== "CONFIRMED"
+      ) {
+        payment.gatewayResponse = webhookData;
+        if (payment.status === "PENDING") {
+          payment.status = "PROCESSING";
+        }
+        await payment.save();
+        if (order.paymentStatus === "PENDING") {
+          order.paymentStatus = "PROCESSING";
+          await order.save();
+        }
+      }
+
       console.log(
-        `[Webhook] ONLINE order ${order.orderId} payment not completed (FastRR status: ${status}). Marking FAILED.`
-      );
-      await markOrderAndPaymentFailed(
-        order,
-        payment,
-        webhookData?.message || webhookData?.error || `Payment not completed (status: ${status})`,
-        webhookData
+        `[Webhook] Intermediate status (${status || "UNKNOWN"}) received for ONLINE order ${order.orderId} — keeping ${order.paymentStatus}.`
       );
 
       return res.status(200).json({
         success: true,
-        message: "FastRR webhook: payment not completed, order marked FAILED",
+        message: "FastRR intermediate webhook acknowledged",
         status,
         orderId: order.orderId,
-        paymentStatus: "FAILED",
-        orderStatus: "CANCELLED",
+        paymentStatus: order.paymentStatus,
+        orderStatus: order.orderStatus,
       });
     }
 
@@ -2245,9 +3226,12 @@ module.exports = {
   syncFastrrOrder,
   isPaymentSuccessful,
   isPaymentFailed,
+  isStalePendingPayment,
   markOrderAndPaymentFailed,
   resolveAndSaveOrderAddress,
   updateOrderAddressFromFastRR,
   buildShiprocketOrderPayload,
   parseAddressData,
+  createOrderAndPaymentFromFastRR,
+  findPaymentByAnyIdentifier,
 };

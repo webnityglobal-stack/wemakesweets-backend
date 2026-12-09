@@ -408,7 +408,7 @@ const createOrder = async (req, res) => {
     // =================================================
 
     const orderId =
-      `WMS-${Date.now()}`;
+      `WMS-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
 
     // =================================================
     // RESOLVE INITIAL SHIPPING ADDRESS
@@ -713,7 +713,8 @@ const getMyOrders = async (
         (o.paymentMethod === "ONLINE" &&
           (o.paymentStatus === "PROCESSING" || o.paymentStatus === "PENDING") &&
           (o.orderStatus === "PENDING" || o.orderStatus === "PROCESSING")) ||
-        (o.orderStatus === "CONFIRMED" && (!o.shiprocket?.orderId || !o.fastrrSyncedAt))
+        ((o.orderStatus === "CONFIRMED" || o.paymentStatus === "PAID") &&
+          (!o.shiprocket?.orderId || !o.fastrrSyncedAt))
     );
 
     if (pendingFastrrOrders.length > 0) {
@@ -722,6 +723,7 @@ const getMyOrders = async (
           syncFastrrOrder,
           isPaymentSuccessful,
           isPaymentFailed,
+          isStalePendingPayment,
           markOrderAndPaymentFailed,
         } = require("./paymentController");
         for (const o of pendingFastrrOrders) {
@@ -734,7 +736,6 @@ const getMyOrders = async (
               if (isPaymentSuccessful(null, checkoutDetails, null)) {
                 await syncFastrrOrder(o, payment, checkoutDetails, null);
               } else if (isPaymentFailed(null, checkoutDetails, null)) {
-                // FastRR ne explicitly failed bataya
                 await markOrderAndPaymentFailed(
                   o,
                   payment,
@@ -746,39 +747,48 @@ const getMyOrders = async (
                 o.orderStatus = "CANCELLED";
                 o.paymentStatus = "FAILED";
               } else if (
-                (o.paymentStatus === "PROCESSING" || o.paymentStatus === "PENDING") &&
-                o.paymentMethod === "ONLINE"
+                (o.orderStatus === "CONFIRMED" || o.paymentStatus === "PAID") &&
+                !o.shiprocket?.orderId
               ) {
-                // Payment complete nahi hui (user ne cancel kiya ya timeout) — FAILED mark karo
+                await syncFastrrOrder(o, payment, checkoutDetails, null);
+              } else if (
+                (o.paymentStatus === "PROCESSING" || o.paymentStatus === "PENDING") &&
+                o.paymentMethod === "ONLINE" &&
+                isStalePendingPayment(o, payment)
+              ) {
                 await markOrderAndPaymentFailed(
                   o,
                   payment,
-                  "Payment not completed / cancelled by user",
+                  "Payment not completed / session expired",
                   checkoutDetails
                 );
                 o.orderStatus = "CANCELLED";
                 o.paymentStatus = "FAILED";
               }
             } catch (syncErr) {
-              // FastRR se connect nahi ho saka — PROCESSING orders ko bhi fail karo
+              console.warn(
+                `[getMyOrders] FastRR check failed for ${o.orderId}:`,
+                syncErr.message
+              );
               if (
-                (o.paymentStatus === "PROCESSING" || o.paymentStatus === "PENDING") &&
-                o.paymentMethod === "ONLINE"
+                (o.orderStatus === "CONFIRMED" || o.paymentStatus === "PAID") &&
+                !o.shiprocket?.orderId &&
+                payment
               ) {
-                await markOrderAndPaymentFailed(
-                  o,
-                  payment,
-                  "Payment not completed / checkout cancelled"
-                );
-                o.orderStatus = "CANCELLED";
-                o.paymentStatus = "FAILED";
+                await syncFastrrOrder(o, payment, null, null);
               }
             }
           } else if (
-            (o.paymentStatus === "PROCESSING" || o.paymentStatus === "PENDING") &&
-            o.paymentMethod === "ONLINE"
+            (o.orderStatus === "CONFIRMED" || o.paymentStatus === "PAID") &&
+            !o.shiprocket?.orderId &&
+            payment
           ) {
-            // Gateway order ID bhi nahi hai — payment kab tak initiate nahi hua
+            await syncFastrrOrder(o, payment, null, null);
+          } else if (
+            (o.paymentStatus === "PROCESSING" || o.paymentStatus === "PENDING") &&
+            o.paymentMethod === "ONLINE" &&
+            isStalePendingPayment(o, payment)
+          ) {
             await markOrderAndPaymentFailed(
               o,
               payment,
@@ -935,16 +945,22 @@ const getOrderById = async (
     }
 
     // Auto-sync with FastRR if order is not confirmed, shiprocket not created, or not synced
-    if (order.orderStatus !== "CONFIRMED" || !order.shiprocket?.orderId || !order.fastrrSyncedAt) {
+    if (
+      order.orderStatus !== "CONFIRMED" ||
+      !order.shiprocket?.orderId ||
+      !order.fastrrSyncedAt
+    ) {
       try {
         const payment = await Payment.findOne({ order: order._id });
+        const {
+          syncFastrrOrder,
+          isPaymentSuccessful,
+          isPaymentFailed,
+          isStalePendingPayment,
+          markOrderAndPaymentFailed,
+        } = require("./paymentController");
+
         if (payment && payment.gatewayOrderId) {
-          const {
-            syncFastrrOrder,
-            isPaymentSuccessful,
-            isPaymentFailed,
-            markOrderAndPaymentFailed,
-          } = require("./paymentController");
           let checkoutDetails = await fetchFastRROrderDetails(
             String(payment.gatewayOrderId)
           );
@@ -952,15 +968,15 @@ const getOrderById = async (
           let isSuccess = isPaymentSuccessful(null, checkoutDetails, null);
 
           // If still INITIATED / PROCESSING and this is ONLINE payment, wait 2s and retry once
-          // (card 3DS payment settlements typically take 1-2 seconds after bank OTP redirect)
           const cdStatus = String(
             checkoutDetails?.result?.status || checkoutDetails?.status || ""
           ).toUpperCase();
 
           if (
             !isSuccess &&
+            !isPaymentFailed(null, checkoutDetails, null) &&
             order.paymentMethod === "ONLINE" &&
-            (cdStatus === "INITIATED" || cdStatus === "PROCESSING" || cdStatus === "")
+            ["INITIATED", "PROCESSING", "PENDING", "CREATED", ""].includes(cdStatus)
           ) {
             console.log(
               `[Order Sync] Order ${order.orderId} in FastRR is ${cdStatus}, waiting 2s for 3DS settlement...`
@@ -986,7 +1002,6 @@ const getOrderById = async (
               });
             }
           } else if (isPaymentFailed(null, checkoutDetails, null)) {
-            // FastRR ne explicitly failed bataya
             await markOrderAndPaymentFailed(
               order,
               payment,
@@ -1005,19 +1020,35 @@ const getOrderById = async (
               });
             }
           } else if (
-            (order.paymentStatus === "PROCESSING" || order.paymentStatus === "PENDING") &&
-            order.paymentMethod === "ONLINE"
+            (order.orderStatus === "CONFIRMED" ||
+              order.paymentStatus === "PAID") &&
+            !order.shiprocket?.orderId
           ) {
-            // User ne cancel kiya — payment complete nahi hui, FAILED mark karo
+            await syncFastrrOrder(order, payment, checkoutDetails, null);
+            const syncedOrder = await Order.findById(order._id)
+              .populate("items.product", "name salePrice images sku variants")
+              .populate("paymentId");
+            if (syncedOrder) {
+              return res.status(200).json({
+                success: true,
+                order: syncedOrder,
+              });
+            }
+          } else if (
+            (order.paymentStatus === "PROCESSING" ||
+              order.paymentStatus === "PENDING") &&
+            order.paymentMethod === "ONLINE" &&
+            isStalePendingPayment(order, payment)
+          ) {
             console.log(
-              `[OrderById] ONLINE payment not completed for ${order.orderId}, marking FAILED.`
+              `[OrderById] Stale ONLINE payment not completed for ${order.orderId}, marking FAILED.`
             );
             await markOrderAndPaymentFailed(
               order,
               payment,
               checkoutDetails?.result?.error ||
                 checkoutDetails?.message ||
-                "Payment not completed / cancelled by user",
+                "Payment not completed / session expired",
               checkoutDetails
             );
             const syncedOrder = await Order.findById(order._id)
@@ -1029,6 +1060,22 @@ const getOrderById = async (
                 order: syncedOrder,
               });
             }
+          }
+        } else if (
+          payment &&
+          (order.orderStatus === "CONFIRMED" ||
+            order.paymentStatus === "PAID") &&
+          !order.shiprocket?.orderId
+        ) {
+          await syncFastrrOrder(order, payment, null, null);
+          const syncedOrder = await Order.findById(order._id)
+            .populate("items.product", "name salePrice images sku variants")
+            .populate("paymentId");
+          if (syncedOrder) {
+            return res.status(200).json({
+              success: true,
+              order: syncedOrder,
+            });
           }
         }
       } catch (syncErr) {
