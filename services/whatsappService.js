@@ -540,15 +540,60 @@ const sendResetPasswordOtp = async (to, otp, customerName) => {
   };
 };
 
+const sanitizeTemplateParam = (value, fallback = "N/A") => {
+  const cleaned = String(value ?? "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return cleaned || fallback;
+};
+
+const formatOrderItems = (items = []) => {
+  if (!Array.isArray(items) || items.length === 0) {
+    return "WeMake Sweets & Snacks";
+  }
+  const parts = items
+    .map((item) => {
+      const itemName = String(item?.name || "Item").trim();
+      const qty = Number(item?.quantity || 1);
+      return qty > 1 ? `${itemName} x${qty}` : itemName;
+    })
+    .filter(Boolean);
+  const summary = sanitizeTemplateParam(parts.join(", "), "WeMake Sweets & Snacks");
+  return summary.length > 500 ? `${summary.slice(0, 497)}...` : summary;
+};
+
+const formatDeliveryDate = (value) => {
+  if (!value) return "3-5 business days";
+  const raw = String(value).trim();
+  if (!raw) return "3-5 business days";
+  const parsed = new Date(raw);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleDateString("en-IN", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    });
+  }
+  return sanitizeTemplateParam(raw, "3-5 business days");
+};
+
 /**
  * 3. Order Confirmed
  * Template: wms_order_confirmed
- * {{1}} = Customer Name, {{2}} = Order ID
+ * {{1}} = Customer Name, {{2}} = Order ID, {{3}} = Items
  */
-const sendOrderConfirmedTemplate = async (to, customerName, orderId) => {
+const sendOrderConfirmedTemplate = async (to, customerName, orderId, items) => {
+  const name = sanitizeTemplateParam(customerName, "Valued Customer");
+  const oid = sanitizeTemplateParam(orderId, "Order");
+  const itemsText = Array.isArray(items)
+    ? formatOrderItems(items)
+    : sanitizeTemplateParam(items, "WeMake Sweets & Snacks");
+
   return await sendTemplateMessage(to, "wms_order_confirmed", [
-    customerName || "Valued Customer",
-    orderId,
+    name,
+    oid,
+    itemsText,
   ]);
 };
 
@@ -567,12 +612,32 @@ const sendOrderPackedTemplate = async (to, customerName, orderId) => {
 /**
  * 5. Order Shipped
  * Template: wms_order_shipped
- * {{1}} = Customer Name, {{2}} = Order ID
+ * {{1}} = Customer Name, {{2}} = Order ID, {{3}} = Courier, {{4}} = Tracking Link, {{5}} = Expected Delivery
  */
-const sendOrderShippedTemplate = async (to, customerName, orderId) => {
+const sendOrderShippedTemplate = async (
+  to,
+  customerName,
+  orderId,
+  courier,
+  trackingLink,
+  deliveryDate
+) => {
+  const websiteUrl = (process.env.FRONTEND_URL || "https://wemakesweets.com").replace(/\/+$/, "");
+  const name = sanitizeTemplateParam(customerName, "Valued Customer");
+  const oid = sanitizeTemplateParam(orderId, "Order");
+  const courierText = sanitizeTemplateParam(courier, "Our Delivery Partner");
+  const trackingText = sanitizeTemplateParam(
+    trackingLink,
+    `${websiteUrl}/orders/${encodeURIComponent(oid)}`
+  );
+  const etaText = formatDeliveryDate(deliveryDate);
+
   return await sendTemplateMessage(to, "wms_order_shipped", [
-    customerName || "Valued Customer",
-    orderId,
+    name,
+    oid,
+    courierText,
+    trackingText,
+    etaText,
   ]);
 };
 
@@ -591,20 +656,21 @@ const sendOutForDeliveryTemplate = async (to, customerName, orderId) => {
 /**
  * 7. Delivered
  * Template: wms_order_delivered
- * {{1}} = Customer Name, {{2}} = Order ID
+ * {{1}} = Customer Name, {{2}} = Review Link
  */
-const sendOrderDeliveredTemplate = async (to, customerName, orderId) => {
+const sendOrderDeliveredTemplate = async (to, customerName, orderId, reviewLink) => {
+  const websiteUrl = (process.env.FRONTEND_URL || "https://wemakesweets.com").replace(/\/+$/, "");
   const name =
     customerName &&
     String(customerName).trim() &&
     !["customer", "valued customer"].includes(String(customerName).trim().toLowerCase())
-      ? String(customerName).trim()
+      ? sanitizeTemplateParam(customerName, "Customer")
       : "Customer";
-  const oid = String(orderId || "").trim();
+  const link = sanitizeTemplateParam(reviewLink, `${websiteUrl}/my-orders`);
 
   return await sendTemplateMessage(to, "wms_order_delivered", [
     name,
-    oid,
+    link,
   ]);
 };
 
@@ -705,20 +771,92 @@ const sendOrderStatusNotification = async (orderOrId, newStatus) => {
     let result = null;
     switch (normalizedStatus) {
       case "CONFIRMED":
-        result = await sendOrderConfirmedTemplate(phone, customerName, orderId);
+        result = await sendOrderConfirmedTemplate(
+          phone,
+          customerName,
+          orderId,
+          order.items
+        );
         break;
       case "PACKED":
         result = await sendOrderPackedTemplate(phone, customerName, orderId);
         break;
-      case "SHIPPED":
-        result = await sendOrderShippedTemplate(phone, customerName, orderId);
+      case "SHIPPED": {
+        const websiteUrl = (process.env.FRONTEND_URL || "https://wemakesweets.com").replace(/\/+$/, "");
+        let courierName = order.shiprocket?.courierName || "";
+        let awbCode = order.shiprocket?.awbCode || "";
+        let trackingUrl = order.shiprocket?.trackingUrl || "";
+        let deliveryDate = "";
+
+        if (order.shiprocket?.shipmentId || awbCode) {
+          try {
+            const { trackByShipment, trackByAWB } = require("./shiprocketService");
+            const trackRes = order.shiprocket?.shipmentId
+              ? await trackByShipment(order.shiprocket.shipmentId)
+              : await trackByAWB(awbCode);
+
+            const trackingData =
+              (order.shiprocket?.shipmentId && trackRes?.[order.shiprocket.shipmentId]?.tracking_data) ||
+              trackRes?.tracking_data ||
+              (trackRes && typeof trackRes === "object" ? Object.values(trackRes)[0]?.tracking_data : null) ||
+              null;
+
+            const trackEntry = trackingData?.shipment_track?.[0] || {};
+            if (!courierName && trackEntry.courier_name) {
+              courierName = trackEntry.courier_name;
+            }
+            if (!awbCode && trackEntry.awb_code) {
+              awbCode = trackEntry.awb_code;
+            }
+            if (!trackingUrl && trackingData?.track_url) {
+              trackingUrl = trackingData.track_url;
+            }
+            deliveryDate = trackingData?.etd || trackEntry.edd || trackEntry.etd || "";
+          } catch (srErr) {
+            console.warn(
+              `⚠️ [WhatsApp SHIPPED] Could not fetch Shiprocket tracking details for ${orderId}:`,
+              srErr.message
+            );
+          }
+        }
+
+        const finalTrackingLink =
+          trackingUrl ||
+          (awbCode ? `https://shiprocket.co/tracking/${awbCode}` : `${websiteUrl}/orders/${encodeURIComponent(orderId)}`);
+
+        result = await sendOrderShippedTemplate(
+          phone,
+          customerName,
+          orderId,
+          courierName,
+          finalTrackingLink,
+          deliveryDate
+        );
         break;
+      }
       case "OUT_FOR_DELIVERY":
         result = await sendOutForDeliveryTemplate(phone, customerName, orderId);
         break;
-      case "DELIVERED":
-        result = await sendOrderDeliveredTemplate(phone, customerName, orderId);
+      case "DELIVERED": {
+        const websiteUrl = (process.env.FRONTEND_URL || "https://wemakesweets.com").replace(/\/+$/, "");
+        const singleItem =
+          Array.isArray(order.items) && order.items.length === 1 ? order.items[0] : null;
+        const singleProductId =
+          singleItem?.product && typeof singleItem.product === "object"
+            ? singleItem.product._id || singleItem.product.id
+            : singleItem?.product;
+        const reviewLink = singleProductId
+          ? `${websiteUrl}/products/${singleProductId}#reviews`
+          : `${websiteUrl}/my-orders`;
+
+        result = await sendOrderDeliveredTemplate(
+          phone,
+          customerName,
+          orderId,
+          reviewLink
+        );
         break;
+      }
       default:
         console.log(`ℹ️ No WhatsApp template configured for status: ${normalizedStatus}`);
         return null;
